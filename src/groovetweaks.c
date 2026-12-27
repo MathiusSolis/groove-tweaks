@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.4.3"
+#define VERSION "0.4.4"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -26,6 +26,7 @@
 #define POOL_MARK_B   0x00586170u
 #define BLINK         0x005844D8u   /* per-render counters */
 #define TEXANIM       0x005861D4u
+#define PAUSED        0x00584240u   /* non-zero while the pause menu is open: the logic steps do not run */
 #define PLAY_SOUND    0x00546170u   /* (0, -0x80, 8): the menu's change sound */
 #define ENT_HEAD      0x006D9A38u   /* entity list: next at +4 */
 #define ENT_POOL      0x006D99C0u   /* pool base, entries of 0x154 */
@@ -458,8 +459,10 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
                                             /* 5: title screen options, 6: load/save screen; both 3D scenes */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
-    if (g_rate <= 30 || mode == 0x11 || (mode == 12 && g_rate <= 60))   /* 0x11: drawn differently; 12: level
-                                               select map, already 60 fps */
+    /* left alone: native rate; 0x11 (drawn differently); the level select map (12) at 60 or less (its own rate);
+     * the pause menu open in a level (the game is stopped: nothing to blend, and repeated draws only cause trouble) */
+    if (g_rate <= 30 || mode == 0x11 || (mode == 12 && g_rate <= 60) ||
+        ((mode == 3 || mode == 4) && *(volatile int *)PAUSED != 0))
     {
         memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with when interpolation resumes */
         g_cam_prev_valid = 0;
