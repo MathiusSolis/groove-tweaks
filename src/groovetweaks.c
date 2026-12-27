@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.3.0"
+#define VERSION "0.3.2"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -63,13 +63,14 @@ static unsigned int g_frame;
 /* 2D layer: the logic queues HUD items in the sorted list (3 layers x 0x800 buckets of nodes: next +0, vertices +4,
  * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv, 0x1C bytes. Each item is paired with an item
  * of the same bucket in the previous step with the same texture, vertex count and texture coordinates (a font letter
- * is a place in the font texture) and the same occurrence of that look in the bucket, and its x, y blended. Pairing by order made
- * texts tremble (letters paired with other letters), and the nearest same letter swapped repeated letters as they
- * moved. */
+ * is a place in the font texture) and the same rank among those look-alikes from left to right, and its x, y
+ * blended. Pairing by order made
+ * texts tremble (letters paired with other letters); the nearest same letter, or the same occurrence in the list,
+ * swapped repeated letters ("oo" in "Groove", waving letters). */
 #define MAX_2D       8192
 #define MAX_2D_VERTS 131072
 #define SNAP_2D      20.0f        /* pixels: farther in one step is a wrong pair (e.g. menu rows), drawn as it is */
-struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; };
+struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; int rank; };
 static struct item2d g_2d_prev[MAX_2D], g_2d_cur[MAX_2D];
 static int g_2d_prev_n, g_2d_cur_n, g_2d_prev_valid;
 static float g_xy_prev[MAX_2D_VERTS * 2], g_xy_cur[MAX_2D_VERTS * 2];
@@ -302,10 +303,29 @@ static void Capture2D(const unsigned int *heads)
             n++;
         }
     g_2d_cur_n = n;
-    /* pair each item with the item of the same bucket in the previous step that looks the same (texture, vertex
-     * count, texture coordinates) and is the same occurrence of that look: the 2nd "O" of a text with the 2nd "O" */
+    /* rank of each item among the items of its bucket that look the same (texture, vertex count, texture
+     * coordinates), left to right (top to bottom on ties): repeated letters keep their place in the text whatever
+     * order the game queued them in */
+    for (i = 0; i < n; i++) {
+        struct item2d *c = &g_2d_cur[i];
+        int j;
+        float cx = g_xy_cur[c->xy * 2], cy = g_xy_cur[c->xy * 2 + 1];
+        c->rank = 0;
+        if (!c->count) continue;
+        for (j = i - 1; j >= 0 && g_2d_cur[j].bucket == c->bucket; j--) ;
+        for (j++; j < n && g_2d_cur[j].bucket == c->bucket; j++) {
+            struct item2d *o = &g_2d_cur[j];
+            float ox, oy;
+            if (j == i || o->tex != c->tex || o->count != c->count || memcmp(o->uv, c->uv, sizeof c->uv)) continue;
+            ox = g_xy_cur[o->xy * 2]; oy = g_xy_cur[o->xy * 2 + 1];
+            if (ox < cx || (ox == cx && (oy < cy || (oy == cy && j < i))))   /* exact: a letter and its
+                                                                                 shadow are 1-2 px apart */
+                c->rank++;
+        }
+    }
+    /* pair with the item of the same bucket, look and rank in the previous step */
     {
-        int p = 0, q, j, occ, seen;
+        int p = 0, q;
         for (i = 0; i < n; i++) {
             struct item2d *c = &g_2d_cur[i];
             g_2d_match[i] = -1;
@@ -313,16 +333,12 @@ static void Capture2D(const unsigned int *heads)
                 continue;
             while (p < g_2d_prev_n && g_2d_prev[p].bucket < c->bucket)
                 p++;
-            occ = 0;
-            for (j = i - 1; j >= 0 && g_2d_cur[j].bucket == c->bucket; j--)
-                if (g_2d_cur[j].tex == c->tex && g_2d_cur[j].count == c->count && !memcmp(g_2d_cur[j].uv, c->uv, sizeof c->uv))
-                    occ++;
-            seen = 0;
             for (q = p; q < g_2d_prev_n && g_2d_prev[q].bucket == c->bucket; q++) {
                 struct item2d *o = &g_2d_prev[q];
-                if (o->tex != c->tex || o->count != c->count || memcmp(o->uv, c->uv, sizeof c->uv))
-                    continue;
-                if (seen++ == occ) { g_2d_match[i] = q; break; }
+                if (o->rank == c->rank && o->tex == c->tex && o->count == c->count && !memcmp(o->uv, c->uv, sizeof c->uv)) {
+                    g_2d_match[i] = q;
+                    break;
+                }
             }
         }
     }
