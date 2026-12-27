@@ -13,8 +13,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <math.h>
 
-#define VERSION "0.4.6"
+#define VERSION "0.5.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -93,6 +94,9 @@ static struct part_state *PartSlot(unsigned int node, int insert)
 
 static FILE *g_log;
 static char g_ini[MAX_PATH];
+static volatile int g_aspect_auto = 1;   /* Aspect = auto: the 3D view fits the screen's shape; 0 = original 4:3 */
+static volatile float g_fov = 1.0f;      /* FOV multiplier: 1 = the original view (vertical, Hor+ on wide screens) */
+static volatile int g_proj_dirty;        /* settings changed: compute the projection again */
 static volatile int g_rate = 120;   /* FrameRate from the INI: 30 = native (no extra draws), else draws per second */
 static unsigned int g_heads[DRAW_HEADS_N];
 static LARGE_INTEGER g_freq;
@@ -445,6 +449,54 @@ int __cdecl MapSound(int a, int b, int c)
     return ((int (__cdecl *)(int, int, int))PLAY_SOUND)(a, b, c);
 }
 
+/* 3D projection (FUN_00402910, thiscall on the camera, called at 0x41A476 and 0x41E308 when the camera changes):
+ * t = tan(camera FOV [cam+0x20] * 0.4545 [0x56E050] * a); horizontal scale [0x57D868] = 1 / t, vertical scale
+ * [0x57D7E4] = 1 / (0.75 [0x582F84] * t * b). The 0.75 is a fixed 4:3 shape: on any other screen the image is
+ * stretched. The replacement keeps the original vertical view and widens the horizontal one to the screen (Hor+;
+ * on screens narrower than 4:3 it keeps the horizontal view and opens the vertical one), then applies FOV. */
+#define PROJ_TAN      0x0057D7E0u
+#define PROJ_X        0x0057D868u
+#define PROJ_Y        0x0057D7E4u
+#define PROJ_ASPECT   0x00582F84u   /* 0.75, set with the display mode */
+#define PROJ_ANGLE_K  0x0056E050u   /* double */
+#define PROJ_ONE      0x0056E008u   /* float, 1.0 */
+#define SCREEN_WH     0x00583038u   /* width, height in pixels */
+
+static void *g_cam;
+static float g_cam_a, g_cam_b;
+static unsigned int g_proj_w, g_proj_h;
+
+static float ScreenShape(void)   /* screen width/height over 4:3; 1 when the original shape is asked for */
+{
+    unsigned int w = ((volatile unsigned int *)SCREEN_WH)[0], h = ((volatile unsigned int *)SCREEN_WH)[1];
+    if (!g_aspect_auto || !w || !h)
+        return 1.0f;
+    return ((float)w / (float)h) / (4.0f / 3.0f);
+}
+
+static void ProjCompute(void)
+{
+    float t, one = *(float *)PROJ_ONE, k = ScreenShape(), fov = g_fov, x, y;
+    if (!g_cam)
+        return;
+    t = (float)tan((double)*(float *)((char *)g_cam + 0x20) * *(double *)PROJ_ANGLE_K * g_cam_a);
+    *(float *)PROJ_TAN = t;
+    x = one / t;
+    y = one / (*(float *)PROJ_ASPECT * t * g_cam_b);
+    if (k >= 1.0f) x /= k;   /* wider than 4:3: open the sides */
+    else y *= k;             /* narrower: open the top and bottom */
+    *(float *)PROJ_X = x / fov;
+    *(float *)PROJ_Y = y / fov;
+    g_proj_w = ((volatile unsigned int *)SCREEN_WH)[0];
+    g_proj_h = ((volatile unsigned int *)SCREEN_WH)[1];
+}
+
+void __attribute__((thiscall)) Projection(void *cam, float a, float b)
+{
+    g_cam = cam; g_cam_a = a; g_cam_b = b;
+    ProjCompute();
+}
+
 /* Replaces the game's render call: draws, waits half a tick, restores what the draw consumed and draws again. */
 unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
 {
@@ -459,6 +511,10 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
                                             /* 5: title screen options, 6: load/save screen; both 3D scenes */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
+    if (g_proj_dirty || g_proj_w != ((volatile unsigned int *)SCREEN_WH)[0] || g_proj_h != ((volatile unsigned int *)SCREEN_WH)[1]) {
+        g_proj_dirty = 0;            /* settings or resolution changed */
+        ProjCompute();
+    }
     /* left alone: native rate; 0x11 (drawn differently); the level select map (12) at 60 or less (its own rate);
      * the pause menu open in a level (the game is stopped: nothing to blend, and repeated draws only cause trouble) */
     if (g_rate <= 30 || mode == 0x11 || (mode == 12 && g_rate <= 60) ||
@@ -581,6 +637,20 @@ static void ReadIni(void)
     if (r != g_rate || !g_logged_extra) {
         Log("FrameRate = %s (%d draws per second%s)", buf, r, r <= 30 ? ", native: no interpolation" : "");
         g_rate = r;
+    }
+    {
+        int a;
+        float f;
+        GetPrivateProfileStringA("GrooveTweaks", "Aspect", "auto", buf, sizeof buf, g_ini);
+        a = _strnicmp(buf, "original", 8) != 0 && _strnicmp(buf, "4:3", 3) != 0;
+        GetPrivateProfileStringA("GrooveTweaks", "FOV", "1.0", buf, sizeof buf, g_ini);
+        f = (float)atof(buf);
+        if (f < 0.5f) f = 0.5f;
+        if (f > 2.0f) f = 2.0f;
+        if (a != g_aspect_auto || f != g_fov) {
+            g_aspect_auto = a; g_fov = f; g_proj_dirty = 1;
+            Log("Aspect = %s, FOV = %.2f", a ? "auto" : "original 4:3", f);
+        }
     }
 }
 
@@ -744,6 +814,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("Render call not as expected at 0x%X: not groove.exe 2001 Spanish? Nothing patched.", RENDER_CALL);
         BuildPage();
+        if (HookCall(0x41A476, 0x402910, (const void *)Projection) && HookCall(0x41E308, 0x402910, (const void *)Projection))
+            Log("Projection hooked: 3D view fits the screen");
+        else
+            Log("Projection calls not as expected: the 3D view keeps the 4:3 shape");
         if (!HookCall(0x41B2D1, PLAY_SOUND, (const void *)MapSound))
             Log("Level select sound call not as expected: its sound may repeat");
         if (HookCall(MENU_INPUT_CALL, MENU_INPUT, (const void *)MenuInput))
