@@ -2,8 +2,8 @@
  *
  * The game runs its logic in fixed 30 Hz ticks (FUN_0041cee0(30) waits for the next tick and stores the number of
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
- * In gameplay every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
- * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
+ * Between two logic steps the game is drawn every 1/FrameRate s, each draw blended between the previous and the
+ * current logic state by the time elapsed (entities and camera in 3D scenes), the last one the current state. The draws' side effects (2D list, vertex pool, counters) are
  * put back between them. Blended: entity position, angles and scale, the camera, particles, the 2D layer queued by the
  * logic (HUD, texts: vertices of each item, paired with the previous step's item) and rigid-part animation (each
  * animation frame holds one 4x4 matrix per model part; the in-between draws get a blend of the previous and the
@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.3.2"
+#define VERSION "0.4.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -26,13 +26,13 @@
 #define POOL_MARK_B   0x00586170u
 #define BLINK         0x005844D8u   /* per-render counters */
 #define TEXANIM       0x005861D4u
+#define PLAY_SOUND    0x00546170u   /* (0, -0x80, 8): the menu's change sound */
 #define ENT_HEAD      0x006D9A38u   /* entity list: next at +4 */
 #define ENT_POOL      0x006D99C0u   /* pool base, entries of 0x154 */
 #define ENT_STRIDE    0x154
 #define ENT_MAX       2048
 #define CAM_POS       0x005790B0u   /* 3 ints */
 #define CAM_TARGET    0x006D9980u   /* 3 ints */
-#define SUBFRAMES     4             /* draws per 30 Hz logic tick: 2 = 60 fps, 4 = 120 fps */
 #define SNAP_DIST     32768         /* a jump larger than this (8 units) in one step is not blended */
 #define CAM_SNAP_DIST 65536
 
@@ -114,15 +114,15 @@ static int Far(const int *a, const int *b, int limit)
     return 0;
 }
 
-static int g_k;   /* blend factor of the draw being made: g_k / g_sub */
-static int g_sub = SUBFRAMES;   /* draws per logic step this frame */
+static int g_k;           /* number of the draw being made in this logic step, from 1 */
+static float g_alpha;     /* its blend factor: 0 = previous step, 1 = current step */
 
-static int Mid(int a, int b) { return a + (int)((long long)(b - a) * g_k / g_sub); }
+static int Mid(int a, int b) { return a + (int)((float)(b - a) * g_alpha); }
 
 static int MidAngle(int a, int b)   /* angles: a full turn is 2^24 */
 {
     int d = (int)((unsigned int)(b - a) << 8) >> 8;
-    return a + d * g_k / g_sub;
+    return a + (int)((float)d * g_alpha);
 }
 
 /* Remember the current state of every entity and the camera (g_cur). */
@@ -156,7 +156,7 @@ static void Capture(void)
     }
 }
 
-/* Put the state g_k / SUBFRAMES of the way from the previous to the current one in the game. */
+/* Put the state g_alpha of the way from the previous to the current one in the game. */
 static void BlendIn(void)
 {
     int i, j;
@@ -235,7 +235,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) BlendedFrame(unsig
     struct ent_state *c, *p;
     float t, *a, *b;
 
-    if (!frame || g_k <= 0 || g_k >= g_sub || e < pool)
+    if (!frame || g_k <= 0 || g_alpha >= 1.0f || e < pool)
         return frame;
     idx = (e - pool) / ENT_STRIDE;
     if (idx >= ENT_MAX)
@@ -247,7 +247,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) BlendedFrame(unsig
     parts = *(unsigned short *)(model + 0x86);
     if (!prevframe || prevframe == frame || parts == 0 || parts > MAX_PARTS)
         return frame;
-    t = (float)g_k / g_sub;
+    t = g_alpha;
     a = (float *)prevframe; b = (float *)frame;
     for (i = 0; i < parts * 16; i++)
         g_parts[i] = a[i] + (b[i] - a[i]) * t;
@@ -347,7 +347,7 @@ static void Capture2D(const unsigned int *heads)
 static void Blend2D(void)
 {
     int i, j;
-    float t = (float)g_k / g_sub;
+    float t = g_alpha;
 
     for (i = 0; i < g_2d_cur_n; i++) {
         struct item2d *c = &g_2d_cur[i], *p;
@@ -409,7 +409,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) ListDraw(void)
         Capture2D((const unsigned int *)DRAW_HEADS);
         g_menu_captured = 1;
     }
-    if (g_k < g_sub)
+    if (g_alpha < 1.0f)
         Blend2D();
     ((void (__cdecl *)(void))LIST_DRAW)();
     Restore2D();
@@ -443,9 +443,9 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         g_cam_prev_valid = 0;
         g_frame += 2;
     }
-    g_sub = (g_rate + rate / 2) / rate;     /* draws per logic step: FrameRate / logic rate, rounded */
-    if (g_sub < 1) g_sub = 1;
-    if (g_sub > 16) g_sub = 16;
+    {
+        static LONGLONG next;               /* when the next draw is due (QPC); carried across steps */
+        LONGLONG tick = g_freq.QuadPart / rate, step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
     mark_a = *(volatile unsigned int *)POOL_MARK_A;
@@ -461,9 +461,13 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         Capture2D(g_heads);
     } else
         g_part_n = 0;
-    for (g_k = 1; g_k <= g_sub; g_k++) {
+    /* Draws every 1/FrameRate s until the next logic step is due; each one blended by the time elapsed since this
+     * step (one step of delay, as every interpolation). Any FrameRate works, not only multiples of 30. */
+    if (next < t0.QuadPart || next > t0.QuadPart + tick)
+        next = t0.QuadPart;
+    for (g_k = 1; g_k <= 16 && (g_k == 1 || next < t0.QuadPart + tick); g_k++) {
         if (g_k > 1) {
-            WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (rate * g_sub));
+            WaitUntil(next);
             memcpy((void *)DRAW_HEADS, g_heads, sizeof g_heads);
             *(volatile unsigned int *)POOL_MARK_A = mark_a;
             *(volatile unsigned int *)POOL_MARK_B = mark_b;
@@ -471,7 +475,9 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             *(volatile unsigned int *)TEXANIM = texanim;
             *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
         }
-        if (g_k < g_sub && gameplay) {
+        g_alpha = (float)(next - t0.QuadPart) / (float)tick + (float)step / (float)tick;
+        if (g_alpha > 1.0f) g_alpha = 1.0f;
+        if (g_alpha < 1.0f && gameplay) {
             BlendIn();
             Blend2D();
         }
@@ -480,6 +486,8 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             Restore();
             Restore2D();
         }
+        next += step;
+    }
     }
     *(volatile int *)TICKS = ticks;
     if (gameplay)
@@ -501,7 +509,7 @@ static int ParseRate(const char *v)
         return 30;
     r = atoi(v);
     if (r < 30) return 30;
-    if (r > 480) return 480;
+    if (r > 360) return 360;
     return r;
 }
 
@@ -551,7 +559,7 @@ static DWORD WINAPI IniWatch(LPVOID unused)
 #define MENU_BACK_CB    0x004171A0u   /* "Volver ..." rows */
 #define IN_LEVEL        0x00584240u
 #define PRESSED         0x005FCB08u   /* 0x20 right, 0x80 left, 0x4000 accept */
-#define PLAY_SOUND      0x00546170u   /* (0, -0x80, 8): the menu's change sound */
+
 #define BACK_TEXT_ITEM  0x00584128u   /* "Volver al menú principal" item of "Opciones diversas" (its text pointer) */
 
 struct menu_item { const char *text; int selectable; int (__cdecl *cb)(int); int arg; int flags; int mask; };
@@ -561,7 +569,7 @@ static struct menu_item g_root_items[16];
 static struct menu_item g_page_items[5];
 static struct menu_desc g_page = {42, 20, 5, 2, g_page_items, 0};
 static char g_rate_text[16];
-static const int k_rates[] = {30, 60, 120, 240};
+static const int k_rates[] = {30, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
 
 static void Save(const char *key, const char *value)
 {
