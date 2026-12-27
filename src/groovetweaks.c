@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.0"
+#define VERSION "0.5.3"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -463,6 +463,7 @@ int __cdecl MapSound(int a, int b, int c)
 #define SCREEN_WH     0x00583038u   /* width, height in pixels */
 
 static void *g_cam;
+static float g_sprite_x = 1.0f / 512.0f;   /* 3D sprite width factor, see k_sprite_sites */
 static float g_cam_a, g_cam_b;
 static unsigned int g_proj_w, g_proj_h;
 
@@ -485,6 +486,7 @@ static void ProjCompute(void)
     y = one / (*(float *)PROJ_ASPECT * t * g_cam_b);
     if (k >= 1.0f) x /= k;   /* wider than 4:3: open the sides */
     else y *= k;             /* narrower: open the top and bottom */
+    g_sprite_x = (1.0f / 512.0f) / (k > 1.0f ? k : 1.0f);
     *(float *)PROJ_X = x / fov;
     *(float *)PROJ_Y = y / fov;
     g_proj_w = ((volatile unsigned int *)SCREEN_WH)[0];
@@ -496,6 +498,102 @@ void __attribute__((thiscall)) Projection(void *cam, float a, float b)
     g_cam = cam; g_cam_a = a; g_cam_b = b;
     ProjCompute();
 }
+
+/* 2D on wide screens. The game lays out its 2D (texts, HUD, dialog box, menu arrows) in a virtual 512x240 space
+ * scaled to the screen, so on a wide screen every item comes out stretched. After each 2D emitter call below,
+ * the items it added (at the head of draw list 0 or 1) are narrowed towards the screen's centre to the 4:3 layout
+ * (narrowing each piece around its own centre split pictures made of several pieces and moved animation frames of
+ * different widths). Calls nested in a text or dialog block do nothing of their own. 3D transparent items come from other functions; fades, overlays and the cinema bars
+ * (FUN_00426510, not hooked) keep the full width. */
+static const struct { unsigned int target, site; } k_emit_sites[] = {
+    {0x435D10, 0x4366DE}, {0x435D10, 0x436C35},                                   /* text glyphs */
+    {0x436550, 0x40DC62}, {0x436550, 0x40DCAA}, {0x436550, 0x40DCDA}, {0x436550, 0x40DD11}, {0x436550, 0x41B5DC},
+    {0x436550, 0x41B628}, {0x436550, 0x41B67C}, {0x436550, 0x41B82C}, {0x436550, 0x436762}, {0x436550, 0x43686E},
+    {0x436550, 0x436887}, {0x436550, 0x4368BB}, {0x436550, 0x436913}, {0x436550, 0x4369AC}, {0x436550, 0x4369DF},
+    {0x436550, 0x436A0D}, {0x436A80, 0x436C79},                                   /* text strings */
+    {0x40D970, 0x40DB75}, {0x40D970, 0x40DB7F},                                   /* dialog boxes */
+    {0x425D40, 0x425D2E}, {0x425D40, 0x426EDB}, {0x425D40, 0x427035}, {0x425D40, 0x42716D}, {0x425D40, 0x42728F},
+    {0x425D40, 0x427425}, {0x425D40, 0x427431}, {0x425D40, 0x42743D}, {0x425D40, 0x427449}, {0x425D40, 0x427455},
+    {0x425D40, 0x427461}, {0x425D40, 0x427582}, {0x425D40, 0x427591}, {0x425D40, 0x4276F6}, {0x425D40, 0x427779},
+    {0x425D40, 0x42779B}, {0x425D40, 0x427E35}, {0x425D40, 0x427E7D}, {0x425D40, 0x427EDB},   /* HUD sprites */
+    {0x43C960, 0x40DAF9},                                                         /* dialog box background */
+    {0x424710, 0x418E7B}, {0x424710, 0x418E9E},                                   /* menu arrows */
+    {0x424900, 0x418453}, {0x424900, 0x41846D}, {0x424900, 0x41848D}, {0x424900, 0x418934}, {0x424900, 0x41895F},
+};
+
+static int g_block;   /* depth of nested emitter calls: only the outermost one narrows */
+
+static void Narrow2D(unsigned int old0, unsigned int old1)
+{
+    static unsigned int done[512];
+    float k = ScreenShape(), w = (float)((volatile unsigned int *)SCREEN_WH)[0], lo = 1e9f, hi = -1e9f, c;
+    unsigned int node, n_done, i, j, list, pass;
+    if (k <= 1.0f)
+        return;
+    for (pass = 0; pass < 2; pass++) {   /* 0: extent of the block, 1: narrow it around its centre */
+        n_done = 0;
+        if (pass == 1) {
+            if (lo > hi || (lo <= 1.0f && hi >= w - 1.0f))
+                return;                  /* nothing, or the full screen width: left alone */
+            c = w * 0.5f;   /* towards the screen's centre: pieces of one picture (logo, bars, the coin and its
+                               count, a menu label and its value) keep their places to each other, as in 4:3 */
+        }
+        for (list = 0; list < 2; list++)
+            for (node = ((volatile unsigned int *)DRAW_HEADS)[list]; node && node != (list ? old1 : old0);
+                 node = *(unsigned int *)node) {
+                unsigned int v = *(unsigned int *)(node + 4), n = *(unsigned int *)(node + 8);
+                for (i = 0; i < n_done && done[i] != v; i++) ;
+                if (!v || n == 0 || n > 64 || i < n_done)   /* two items may share one vertex block */
+                    continue;
+                if (n_done < 512) done[n_done++] = v;
+                for (j = 0; j < n; j++) {
+                    float *x = (float *)(v + j * VERT_SIZE);
+                    if (pass == 0) { if (*x < lo) lo = *x; if (*x > hi) hi = *x; }
+                    else *x = c + (*x - c) / k;
+                }
+            }
+    }
+}
+
+typedef long long (__cdecl *emit_fn)(int, int, int, int, int, int, int, int, int, int);
+#define EMIT_WRAP(name, addr) \
+    long long __cdecl __attribute__((force_align_arg_pointer)) name(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j) \
+    { \
+        unsigned int h0 = ((volatile unsigned int *)DRAW_HEADS)[0], h1 = ((volatile unsigned int *)DRAW_HEADS)[1]; \
+        long long r; \
+        g_block++; \
+        r = ((emit_fn)(addr))(a, b, c, d, e, f, g, h, i, j);   /* cdecl: extra arguments are ignored; edx:eax kept */ \
+        if (--g_block == 0) \
+            Narrow2D(h0, h1); \
+        return r; \
+    }
+EMIT_WRAP(EmitGlyph, 0x435D10)
+EMIT_WRAP(EmitText, 0x436550)
+EMIT_WRAP(EmitText2, 0x436A80)
+EMIT_WRAP(EmitDialog, 0x40D970)
+EMIT_WRAP(EmitHud, 0x425D40)
+EMIT_WRAP(EmitBox, 0x43C960)
+EMIT_WRAP(EmitArrow, 0x424710)
+EMIT_WRAP(EmitTri, 0x424900)
+
+static const void *EmitWrapper(unsigned int target)
+{
+    switch (target) {
+    case 0x435D10: return (const void *)EmitGlyph;
+    case 0x436550: return (const void *)EmitText;
+    case 0x436A80: return (const void *)EmitText2;
+    case 0x40D970: return (const void *)EmitDialog;
+    case 0x425D40: return (const void *)EmitHud;
+    case 0x43C960: return (const void *)EmitBox;
+    case 0x424710: return (const void *)EmitArrow;
+    default:       return (const void *)EmitTri;
+    }
+}
+
+/* 3D sprites (smoke, splashes, stars): their on-screen half width is screen width * 1/512 [0x56E1DC] * size, so
+ * they are stretched too. The two instructions (0x42DB36, 0x43269A) read the mod's own factor instead, 1/512
+ * divided by the screen shape. */
+static const unsigned int k_sprite_sites[] = {0x42DB38, 0x43269C};
 
 /* Replaces the game's render call: draws, waits half a tick, restores what the draw consumed and draws again. */
 unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
@@ -818,6 +916,22 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Projection hooked: 3D view fits the screen");
         else
             Log("Projection calls not as expected: the 3D view keeps the 4:3 shape");
+        {
+            unsigned int i, ok = 0, n = sizeof k_emit_sites / sizeof k_emit_sites[0];
+            for (i = 0; i < n; i++)
+                ok += HookCall(k_emit_sites[i].site, k_emit_sites[i].target, EmitWrapper(k_emit_sites[i].target)) != 0;
+            Log("2D on wide screens: %u of %u emitter calls hooked", ok, n);
+            for (i = 0, ok = 0; i < sizeof k_sprite_sites / sizeof k_sprite_sites[0]; i++) {
+                unsigned int *op = (unsigned int *)k_sprite_sites[i];
+                DWORD old;
+                if (*op == 0x0056E1DCu && VirtualProtect(op, 4, PAGE_EXECUTE_READWRITE, &old)) {
+                    *op = (unsigned int)&g_sprite_x;
+                    VirtualProtect(op, 4, old, &old);
+                    ok++;
+                }
+            }
+            Log("3D sprites on wide screens: %u of 2 sites patched", ok);
+        }
         if (!HookCall(0x41B2D1, PLAY_SOUND, (const void *)MapSound))
             Log("Level select sound call not as expected: its sound may repeat");
         if (HookCall(MENU_INPUT_CALL, MENU_INPUT, (const void *)MenuInput))
