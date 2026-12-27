@@ -5,8 +5,16 @@ LDFLAGS = -shared -s -static-libgcc
 
 all: GrooveTweaks.asi
 
+.PHONY: all dist clean
+
 GrooveTweaks.asi: src/groovetweaks.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/groovetweaks.c
 
+VERSION = 1.0
+
+dist: GrooveTweaks.asi
+	rm -rf dist && mkdir -p dist
+	python3 -m zipfile -c dist/GrooveTweaks-$(VERSION).zip GrooveTweaks.asi GrooveTweaks.ini README.md README.es.md LICENSE
+
 clean:
-	rm -f GrooveTweaks.asi
+	rm -rf GrooveTweaks.asi dist
