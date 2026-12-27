@@ -4,7 +4,8 @@
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
  * Every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
  * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
- * put back between them. Blended: entity position, angles and scale, the camera, particles and rigid-part animation (each
+ * put back between them. Blended: entity position, angles and scale, the camera, particles, the 2D layer queued by the
+ * logic (HUD, texts: vertices of each item, paired with the previous step's item) and rigid-part animation (each
  * animation frame holds one 4x4 matrix per model part; the in-between draws get a blend of the previous and the
  * current frame's matrices). */
 #include <windows.h>
@@ -12,7 +13,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.0.5"
+#define VERSION "0.1.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -57,6 +58,21 @@ static struct part_state g_part_prev[PART_HASH];
 static struct { unsigned int node; int pos[3]; } g_part_cur[PART_MAX];
 static int g_part_n;
 static unsigned int g_frame;
+
+/* 2D layer: the logic queues HUD items in the sorted list (3 layers x 0x800 buckets of nodes: next +0, vertices +4,
+ * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv, 0x1C bytes. Each item is paired with an item
+ * of the same bucket in the previous step with the same texture, vertex count and texture coordinates (a font letter
+ * is a place in the font texture) and the same occurrence of that look in the bucket, and its x, y blended. Pairing by order made
+ * texts tremble (letters paired with other letters), and the nearest same letter swapped repeated letters as they
+ * moved. */
+#define MAX_2D       8192
+#define MAX_2D_VERTS 131072
+#define SNAP_2D      20.0f        /* pixels: farther in one step is a wrong pair (e.g. menu rows), drawn as it is */
+struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; };
+static struct item2d g_2d_prev[MAX_2D], g_2d_cur[MAX_2D];
+static int g_2d_prev_n, g_2d_cur_n, g_2d_prev_valid;
+static float g_xy_prev[MAX_2D_VERTS * 2], g_xy_cur[MAX_2D_VERTS * 2];
+static int g_2d_match[MAX_2D];   /* index into g_2d_prev, or -1 */
 
 static struct part_state *PartSlot(unsigned int node, int insert)
 {
@@ -260,6 +276,101 @@ static void WaitUntil(LONGLONG t)
     }
 }
 
+static void Capture2D(const unsigned int *heads)
+{
+    int b, n = 0, xy = 0, i;
+    unsigned int node;
+
+    for (b = 0; b < DRAW_HEADS_N; b++)
+        for (node = heads[b]; node && n < MAX_2D; node = *(unsigned int *)node) {
+            struct item2d *it = &g_2d_cur[n];
+            unsigned int c = *(unsigned int *)(node + 8);
+            it->bucket = b; it->node = node; it->verts = *(unsigned int *)(node + 4); it->count = c;
+            it->tex = *(unsigned int *)(node + 0x14); it->xy = xy;
+            if (!it->verts || c == 0 || xy + (int)c > MAX_2D_VERTS) { it->count = 0; n++; continue; }
+            it->uv[0] = *(float *)(it->verts + 0x14); it->uv[1] = *(float *)(it->verts + 0x18);
+            it->uv[2] = *(float *)(it->verts + (c - 1) * 0x1C + 0x14); it->uv[3] = *(float *)(it->verts + (c - 1) * 0x1C + 0x18);
+            for (i = 0; i < (int)c; i++) {
+                g_xy_cur[(xy + i) * 2] = *(float *)(it->verts + i * 0x1C);
+                g_xy_cur[(xy + i) * 2 + 1] = *(float *)(it->verts + i * 0x1C + 4);
+            }
+            xy += c;
+            n++;
+        }
+    g_2d_cur_n = n;
+    /* pair each item with the item of the same bucket in the previous step that looks the same (texture, vertex
+     * count, texture coordinates) and is the same occurrence of that look: the 2nd "O" of a text with the 2nd "O" */
+    {
+        int p = 0, q, j, occ, seen;
+        for (i = 0; i < n; i++) {
+            struct item2d *c = &g_2d_cur[i];
+            g_2d_match[i] = -1;
+            if (!g_2d_prev_valid || !c->count)
+                continue;
+            while (p < g_2d_prev_n && g_2d_prev[p].bucket < c->bucket)
+                p++;
+            occ = 0;
+            for (j = i - 1; j >= 0 && g_2d_cur[j].bucket == c->bucket; j--)
+                if (g_2d_cur[j].tex == c->tex && g_2d_cur[j].count == c->count && !memcmp(g_2d_cur[j].uv, c->uv, sizeof c->uv))
+                    occ++;
+            seen = 0;
+            for (q = p; q < g_2d_prev_n && g_2d_prev[q].bucket == c->bucket; q++) {
+                struct item2d *o = &g_2d_prev[q];
+                if (o->tex != c->tex || o->count != c->count || memcmp(o->uv, c->uv, sizeof c->uv))
+                    continue;
+                if (seen++ == occ) { g_2d_match[i] = q; break; }
+            }
+        }
+    }
+}
+
+static void Blend2D(void)
+{
+    int i, j;
+    float t = (float)g_k / SUBFRAMES;
+
+    for (i = 0; i < g_2d_cur_n; i++) {
+        struct item2d *c = &g_2d_cur[i], *p;
+        int jump = 0;
+        if (g_2d_match[i] < 0)
+            continue;
+        p = &g_2d_prev[g_2d_match[i]];
+        for (j = 0; j < (int)c->count * 2; j++) {
+            float d = g_xy_cur[c->xy * 2 + j] - g_xy_prev[p->xy * 2 + j];
+            if (d > SNAP_2D || d < -SNAP_2D) { jump = 1; break; }
+        }
+        if (jump)
+            continue;
+        for (j = 0; j < (int)c->count; j++) {
+            float *v = (float *)(c->verts + j * 0x1C);
+            v[0] = g_xy_prev[(p->xy + j) * 2] + (g_xy_cur[(c->xy + j) * 2] - g_xy_prev[(p->xy + j) * 2]) * t;
+            v[1] = g_xy_prev[(p->xy + j) * 2 + 1] + (g_xy_cur[(c->xy + j) * 2 + 1] - g_xy_prev[(p->xy + j) * 2 + 1]) * t;
+        }
+    }
+}
+
+static void Restore2D(void)
+{
+    int i, j;
+
+    for (i = 0; i < g_2d_cur_n; i++) {
+        struct item2d *c = &g_2d_cur[i];
+        for (j = 0; j < (int)c->count; j++) {
+            float *v = (float *)(c->verts + j * 0x1C);
+            v[0] = g_xy_cur[(c->xy + j) * 2];
+            v[1] = g_xy_cur[(c->xy + j) * 2 + 1];
+        }
+    }
+}
+
+static void Keep2D(void)
+{
+    memcpy(g_2d_prev, g_2d_cur, sizeof(struct item2d) * g_2d_cur_n);
+    memcpy(g_xy_prev, g_xy_cur, sizeof(float) * 2 * (g_2d_cur_n ? g_2d_cur[g_2d_cur_n - 1].xy + g_2d_cur[g_2d_cur_n - 1].count : 0));
+    g_2d_prev_n = g_2d_cur_n;
+    g_2d_prev_valid = 1;
+}
+
 /* Replaces the game's render call: draws, waits half a tick, restores what the draw consumed and draws again. */
 unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
 {
@@ -273,6 +384,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with after a menu, cutscene or load */
         g_cam_prev_valid = 0;
         g_frame += 2;                       /* particle positions from before are too old */
+        g_2d_prev_valid = 0;
         return render();
     }
     QueryPerformanceCounter(&t0);
@@ -284,6 +396,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     ticks = *(volatile int *)TICKS;
 
     Capture();
+    Capture2D(g_heads);
     for (g_k = 1; g_k <= SUBFRAMES; g_k++) {
         if (g_k > 1) {
             WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (30 * SUBFRAMES));
@@ -294,13 +407,17 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             *(volatile unsigned int *)TEXANIM = texanim;
             *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
         }
-        if (g_k < SUBFRAMES)
+        if (g_k < SUBFRAMES) {
             BlendIn();
+            Blend2D();
+        }
         r = render();
         Restore();
+        Restore2D();
     }
     *(volatile int *)TICKS = ticks;
     Keep();
+    Keep2D();
     if (!g_logged_extra) { Log("Extra draw running (mode %d)", mode); g_logged_extra = 1; }
     return r;
 }
