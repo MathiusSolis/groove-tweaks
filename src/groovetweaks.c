@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.3"
+#define VERSION "0.5.4"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -590,6 +590,49 @@ static const void *EmitWrapper(unsigned int target)
     }
 }
 
+/* Bitmaps drawn at once, not through the draw list (FUN_0043B990: level select map, pictures on the pause and
+ * level select screens): the six vertices it builds on the stack are narrowed the same way just before the draw
+ * (the "push 0x1C4" at 0x43C0D7 becomes a call to BitmapStub). The tiled background behind those screens (the call
+ * at 0x41B54F) keeps the full width. */
+static int g_bitmap_full;
+
+void __cdecl __attribute__((force_align_arg_pointer)) NarrowBitmap(float *v)
+{
+    float k = ScreenShape(), cx = (float)((volatile unsigned int *)SCREEN_WH)[0] * 0.5f;
+    int j;
+    if (g_bitmap_full || k <= 1.0f)
+        return;
+    for (j = 0; j < 6; j++)
+        v[j * 8] = cx + (v[j * 8] - cx) / k;
+}
+
+extern void BitmapStub(void);
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl _BitmapStub\n"
+    "_BitmapStub:\n"
+    "    pushad\n"
+    "    push ecx\n"                     /* the vertices */
+    "    call _NarrowBitmap\n"
+    "    add esp, 4\n"
+    "    popad\n"
+    "    mov dword ptr [esp], 0x1C4\n"   /* the return address slot becomes the replaced push */
+    "    push 0x43C0DC\n"
+    "    ret\n"
+    ".att_syntax\n");
+
+typedef int (__cdecl *bitmap_fn)(int, int, int, int, int, int, int, int);
+
+int __cdecl __attribute__((force_align_arg_pointer)) BitmapTiled(int a, int b, int c, int d, int e, int f, int g, int h)
+{
+    int r;
+    g_bitmap_full = 1;
+    r = ((bitmap_fn)0x43B990)(a, b, c, d, e, f, g, h);
+    g_bitmap_full = 0;
+    return r;
+}
+
 /* 3D sprites (smoke, splashes, stars): their on-screen half width is screen width * 1/512 [0x56E1DC] * size, so
  * they are stretched too. The two instructions (0x42DB36, 0x43269A) read the mod's own factor instead, 1/512
  * divided by the screen shape. */
@@ -931,6 +974,21 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 }
             }
             Log("3D sprites on wide screens: %u of 2 sites patched", ok);
+            {
+                static const unsigned char push1c4[5] = {0x68, 0xC4, 0x01, 0x00, 0x00};
+                unsigned char code[5] = {0xE8};
+                int rel = (int)((UINT_PTR)BitmapStub - (0x43C0D7 + 5));
+                DWORD old;
+                if (!memcmp((void *)0x43C0D7, push1c4, 5) && HookCall(0x41B54F, 0x43B990, (const void *)BitmapTiled) &&
+                    VirtualProtect((void *)0x43C0D7, 5, PAGE_EXECUTE_READWRITE, &old)) {
+                    memcpy(code + 1, &rel, 4);
+                    memcpy((void *)0x43C0D7, code, 5);
+                    VirtualProtect((void *)0x43C0D7, 5, old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), (void *)0x43C0D7, 5);
+                    Log("Bitmaps on wide screens: hooked");
+                } else
+                    Log("Bitmap draw not as expected: level select pictures stay stretched");
+            }
         }
         if (!HookCall(0x41B2D1, PLAY_SOUND, (const void *)MapSound))
             Log("Level select sound call not as expected: its sound may repeat");
