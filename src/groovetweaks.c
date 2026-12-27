@@ -4,13 +4,15 @@
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
  * Every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
  * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
- * put back between them. Stage 2: entity position, angles and scale, and the camera. */
+ * put back between them. Blended: entity position, angles and scale, the camera, and rigid-part animation (each
+ * animation frame holds one 4x4 matrix per model part; the in-between draws get a blend of the previous and the
+ * current frame's matrices). */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.0.3"
+#define VERSION "0.0.4"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -32,8 +34,12 @@
 #define SNAP_DIST     32768         /* a jump larger than this (8 units) in one step is not blended */
 #define CAM_SNAP_DIST 65536
 
+#define ANIM_DRAW_CALL 0x004364B0u  /* call 0x41FB30 (draw a model) from the entity draw 0x436190 */
+#define MODEL_DRAW     0x0041FB30u
+#define MAX_PARTS      256
+
 struct ent_state {
-    unsigned int ent, model;
+    unsigned int ent, model, anim, frame;
     int pos[3], ang[3], scale[3];
     int valid;
 };
@@ -89,6 +95,7 @@ static void Capture(void)
             continue;
         c = &g_cur[idx];
         c->ent = e; c->model = *(unsigned int *)(e + 0x10);
+        c->anim = *(unsigned int *)(e + 0x14); c->frame = *(unsigned int *)(e + 0x110);
         memcpy(c->ang, (void *)(e + 0x20), 12);
         memcpy(c->pos, (void *)(e + 0x30), 12);
         memcpy(c->scale, (void *)(e + 0x60), 12);
@@ -147,6 +154,52 @@ static void Keep(void)
     g_cam_prev_valid = 1;
 }
 
+
+static float g_parts[MAX_PARTS * 16];
+
+/* Called instead of the model draw from the entity draw: on in-between draws, frame (one 4x4 float matrix per part)
+ * is replaced by a blend of the previous and the current animation frame. tag is entity + 0x133. */
+unsigned int __cdecl __attribute__((force_align_arg_pointer)) BlendedFrame(unsigned int model, unsigned int frame,
+                                                                             unsigned int tag)
+{
+    unsigned int e = tag - 0x133, pool = *(volatile unsigned int *)ENT_POOL, idx, parts, prevframe, i;
+    struct ent_state *c, *p;
+    float t, *a, *b;
+
+    if (!frame || g_k <= 0 || g_k >= SUBFRAMES || e < pool)
+        return frame;
+    idx = (e - pool) / ENT_STRIDE;
+    if (idx >= ENT_MAX)
+        return frame;
+    c = &g_cur[idx]; p = &g_prev[idx];
+    if (!c->valid || !p->valid || c->ent != e || p->ent != e || !c->anim || p->anim != c->anim || p->frame == c->frame)
+        return frame;
+    prevframe = (*(unsigned int **)(c->anim + 0x1C))[p->frame];
+    parts = *(unsigned short *)(model + 0x86);
+    if (!prevframe || prevframe == frame || parts == 0 || parts > MAX_PARTS)
+        return frame;
+    t = (float)g_k / SUBFRAMES;
+    a = (float *)prevframe; b = (float *)frame;
+    for (i = 0; i < parts * 16; i++)
+        g_parts[i] = a[i] + (b[i] - a[i]) * t;
+    return (unsigned int)g_parts;
+}
+
+extern void AnimDrawStub(void);
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl _AnimDrawStub\n"
+    "_AnimDrawStub:\n"
+    "    push dword ptr [esp+0x38]\n"   /* arg 14: entity + 0x133 */
+    "    push dword ptr [esp+0x28]\n"   /* arg 9: animation frame */
+    "    push dword ptr [esp+0x0C]\n"   /* arg 1: model */
+    "    call _BlendedFrame\n"
+    "    add esp, 12\n"
+    "    mov [esp+0x24], eax\n"
+    "    push 0x41FB30\n"
+    "    ret\n"
+    ".att_syntax\n");
 
 static void WaitUntil(LONGLONG t)
 {
@@ -233,9 +286,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         Log("GrooveTweaks " VERSION);
         QueryPerformanceFrequency(&g_freq);
         if (HookCall(RENDER_CALL, RENDER, (const void *)RenderTwice))
-            Log("Render hooked: two draws per logic frame in gameplay");
+            Log("Render hooked: %d draws per logic tick in gameplay", SUBFRAMES);
         else
             Log("Render call not as expected at 0x%X: not groove.exe 2001 Spanish? Nothing patched.", RENDER_CALL);
+        if (HookCall(ANIM_DRAW_CALL, MODEL_DRAW, (const void *)AnimDrawStub))
+            Log("Animation blending on");
+        else
+            Log("Model draw call not as expected at 0x%X: no animation blending", ANIM_DRAW_CALL);
     }
     return TRUE;
 }
