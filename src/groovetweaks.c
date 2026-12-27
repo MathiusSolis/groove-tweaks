@@ -4,7 +4,7 @@
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
  * Every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
  * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
- * put back between them. Blended: entity position, angles and scale, the camera, and rigid-part animation (each
+ * put back between them. Blended: entity position, angles and scale, the camera, particles and rigid-part animation (each
  * animation frame holds one 4x4 matrix per model part; the in-between draws get a blend of the previous and the
  * current frame's matrices). */
 #include <windows.h>
@@ -12,7 +12,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.0.4"
+#define VERSION "0.0.5"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -45,6 +45,30 @@ struct ent_state {
 };
 static struct ent_state g_prev[ENT_MAX], g_cur[ENT_MAX];
 static int g_cam_prev[6], g_cam_cur[6], g_cam_prev_valid;
+
+/* Particles: list at [0x6D97DC], next at +0, position (3 ints) at +8. Their previous positions are kept in a small
+ * hash table keyed by node address, stamped with the frame they were seen in. */
+#define PART_HEAD      0x006D97DCu
+#define PART_MAX       4096
+#define PART_SNAP_DIST 16384
+#define PART_HASH      8192
+struct part_state { unsigned int node, stamp; int pos[3]; };
+static struct part_state g_part_prev[PART_HASH];
+static struct { unsigned int node; int pos[3]; } g_part_cur[PART_MAX];
+static int g_part_n;
+static unsigned int g_frame;
+
+static struct part_state *PartSlot(unsigned int node, int insert)
+{
+    unsigned int h = (node >> 3) * 2654435761u % PART_HASH, i;
+    for (i = 0; i < 32; i++) {
+        struct part_state *s = &g_part_prev[(h + i) % PART_HASH];
+        if (s->node == node) return s;
+        if (insert && (s->node == 0 || s->stamp + 2 < g_frame)) return s;
+        if (!insert && s->node == 0) return 0;
+    }
+    return 0;
+}
 
 static FILE *g_log;
 static unsigned int g_heads[DRAW_HEADS_N];
@@ -103,6 +127,12 @@ static void Capture(void)
     }
     memcpy(g_cam_cur, (void *)CAM_POS, 12);
     memcpy(g_cam_cur + 3, (void *)CAM_TARGET, 12);
+    g_part_n = 0;
+    for (e = *(volatile unsigned int *)PART_HEAD, n = 0; e && n < PART_MAX; e = *(volatile unsigned int *)e, n++) {
+        g_part_cur[g_part_n].node = e;
+        memcpy(g_part_cur[g_part_n].pos, (void *)(e + 8), 12);
+        g_part_n++;
+    }
 }
 
 /* Put the state g_k / SUBFRAMES of the way from the previous to the current one in the game. */
@@ -126,6 +156,13 @@ static void BlendIn(void)
             ((int *)CAM_POS)[i] = Mid(g_cam_prev[i], g_cam_cur[i]);
             ((int *)CAM_TARGET)[i] = Mid(g_cam_prev[3 + i], g_cam_cur[3 + i]);
         }
+    for (j = 0; j < g_part_n; j++) {
+        struct part_state *p = PartSlot(g_part_cur[j].node, 0);
+        if (!p || p->stamp + 1 != g_frame || Far(p->pos, g_part_cur[j].pos, PART_SNAP_DIST))
+            continue;
+        for (i = 0; i < 3; i++)
+            ((int *)(g_part_cur[j].node + 8))[i] = Mid(p->pos[i], g_part_cur[j].pos[i]);
+    }
 }
 
 
@@ -144,11 +181,22 @@ static void Restore(void)
     }
     memcpy((void *)CAM_POS, g_cam_cur, 12);
     memcpy((void *)CAM_TARGET, g_cam_cur + 3, 12);
+    for (i = 0; i < g_part_n; i++)
+        memcpy((void *)(g_part_cur[i].node + 8), g_part_cur[i].pos, 12);
 }
 
 /* Keep the current state as the previous one for the next frame. */
 static void Keep(void)
 {
+    int i;
+
+    for (i = 0; i < g_part_n; i++) {
+        struct part_state *p = PartSlot(g_part_cur[i].node, 1);
+        if (!p) continue;
+        p->node = g_part_cur[i].node; p->stamp = g_frame;
+        memcpy(p->pos, g_part_cur[i].pos, 12);
+    }
+    g_frame++;
     memcpy(g_prev, g_cur, sizeof g_prev);
     memcpy(g_cam_prev, g_cam_cur, sizeof g_cam_prev);
     g_cam_prev_valid = 1;
@@ -224,6 +272,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     if (mode != 3 && mode != 4) {
         memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with after a menu, cutscene or load */
         g_cam_prev_valid = 0;
+        g_frame += 2;                       /* particle positions from before are too old */
         return render();
     }
     QueryPerformanceCounter(&t0);
