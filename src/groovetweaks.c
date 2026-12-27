@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.4.1"
+#define VERSION "0.4.2"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -61,14 +61,14 @@ static int g_part_n;
 static unsigned int g_frame;
 
 /* 2D layer: the logic queues HUD items in the sorted list (3 layers x 0x800 buckets of nodes: next +0, vertices +4,
- * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv 0x1C bytes. Each item is paired with an item
+ * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv (FVF 0x1C4), 0x20 bytes, uv at +0x18. Each item is paired with an item
  * of the same bucket in the previous step with the same texture, vertex count and texture coordinates (a font letter
  * is a place in the font texture) and the same rank among those look-alikes from left to right, and its x, y
  * blended. Pairing by order made
  * texts tremble (letters paired with other letters); the nearest same letter, or the same occurrence in the list,
  * swapped repeated letters ("oo" in "Groove", waving letters). */
 #define MAX_2D       8192
-#define VERT_SIZE    0x1C
+#define VERT_SIZE    0x20         /* a first version assumed 0x1C: it compared colours and wrote over texture coordinates */
 #define MAX_2D_VERTS 131072
 #define SNAP_2D      20.0f        /* pixels: farther in one step is a wrong pair (e.g. menu rows), drawn as it is */
 struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; int rank; };
@@ -294,8 +294,8 @@ static void Capture2D(const unsigned int *heads)
             it->bucket = b; it->node = node; it->verts = *(unsigned int *)(node + 4); it->count = c;
             it->tex = *(unsigned int *)(node + 0x14); it->xy = xy;
             if (!it->verts || c == 0 || xy + (int)c > MAX_2D_VERTS) { it->count = 0; n++; continue; }
-            it->uv[0] = *(float *)(it->verts + 0x14); it->uv[1] = *(float *)(it->verts + 0x18);
-            it->uv[2] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x14); it->uv[3] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x18);
+            it->uv[0] = *(float *)(it->verts + 0x18); it->uv[1] = *(float *)(it->verts + 0x1C);
+            it->uv[2] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x18); it->uv[3] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x1C);
             for (i = 0; i < (int)c; i++) {
                 g_xy_cur[(xy + i) * 2] = *(float *)(it->verts + i * VERT_SIZE);
                 g_xy_cur[(xy + i) * 2 + 1] = *(float *)(it->verts + i * VERT_SIZE + 4);
