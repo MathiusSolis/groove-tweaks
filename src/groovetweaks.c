@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.4.0"
+#define VERSION "0.4.1"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -61,13 +61,14 @@ static int g_part_n;
 static unsigned int g_frame;
 
 /* 2D layer: the logic queues HUD items in the sorted list (3 layers x 0x800 buckets of nodes: next +0, vertices +4,
- * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv, 0x1C bytes. Each item is paired with an item
+ * vertex count +8, texture +0x14), vertices XYZRHW+diffuse+specular+uv 0x1C bytes. Each item is paired with an item
  * of the same bucket in the previous step with the same texture, vertex count and texture coordinates (a font letter
  * is a place in the font texture) and the same rank among those look-alikes from left to right, and its x, y
  * blended. Pairing by order made
  * texts tremble (letters paired with other letters); the nearest same letter, or the same occurrence in the list,
  * swapped repeated letters ("oo" in "Groove", waving letters). */
 #define MAX_2D       8192
+#define VERT_SIZE    0x1C
 #define MAX_2D_VERTS 131072
 #define SNAP_2D      20.0f        /* pixels: farther in one step is a wrong pair (e.g. menu rows), drawn as it is */
 struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; int rank; };
@@ -294,10 +295,10 @@ static void Capture2D(const unsigned int *heads)
             it->tex = *(unsigned int *)(node + 0x14); it->xy = xy;
             if (!it->verts || c == 0 || xy + (int)c > MAX_2D_VERTS) { it->count = 0; n++; continue; }
             it->uv[0] = *(float *)(it->verts + 0x14); it->uv[1] = *(float *)(it->verts + 0x18);
-            it->uv[2] = *(float *)(it->verts + (c - 1) * 0x1C + 0x14); it->uv[3] = *(float *)(it->verts + (c - 1) * 0x1C + 0x18);
+            it->uv[2] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x14); it->uv[3] = *(float *)(it->verts + (c - 1) * VERT_SIZE + 0x18);
             for (i = 0; i < (int)c; i++) {
-                g_xy_cur[(xy + i) * 2] = *(float *)(it->verts + i * 0x1C);
-                g_xy_cur[(xy + i) * 2 + 1] = *(float *)(it->verts + i * 0x1C + 4);
+                g_xy_cur[(xy + i) * 2] = *(float *)(it->verts + i * VERT_SIZE);
+                g_xy_cur[(xy + i) * 2 + 1] = *(float *)(it->verts + i * VERT_SIZE + 4);
             }
             xy += c;
             n++;
@@ -362,7 +363,7 @@ static void Blend2D(void)
         if (jump)
             continue;
         for (j = 0; j < (int)c->count; j++) {
-            float *v = (float *)(c->verts + j * 0x1C);
+            float *v = (float *)(c->verts + j * VERT_SIZE);
             v[0] = g_xy_prev[(p->xy + j) * 2] + (g_xy_cur[(c->xy + j) * 2] - g_xy_prev[(p->xy + j) * 2]) * t;
             v[1] = g_xy_prev[(p->xy + j) * 2 + 1] + (g_xy_cur[(c->xy + j) * 2 + 1] - g_xy_prev[(p->xy + j) * 2 + 1]) * t;
         }
@@ -376,7 +377,7 @@ static void Restore2D(void)
     for (i = 0; i < g_2d_cur_n; i++) {
         struct item2d *c = &g_2d_cur[i];
         for (j = 0; j < (int)c->count; j++) {
-            float *v = (float *)(c->verts + j * 0x1C);
+            float *v = (float *)(c->verts + j * VERT_SIZE);
             v[0] = g_xy_cur[(c->xy + j) * 2];
             v[1] = g_xy_cur[(c->xy + j) * 2 + 1];
         }
@@ -415,6 +416,31 @@ void __cdecl __attribute__((force_align_arg_pointer)) ListDraw(void)
     Restore2D();
 }
 
+/* Level select map (mode 12): the game runs it at 60 steps per second and its menu logic (input, selection, the
+ * transition and the coin/blink counters) lives inside the draw (FUN_0041b140). For the extra draws of a step the
+ * variables that logic changes are put back to how they were before the step, so each draw repeats the same step
+ * instead of running another one, and its sound (call at 0x41B2D1) is muted; the 2D layer is blended as in menus. */
+static const struct { unsigned int addr, len; } k_map_vars[] = {
+    {0x5847F0, 0x20}, {0x57235A, 2}, {0x5845B8, 4}, {0x584AB8, 8}, {0x5FCBF0, 4}, {0x5FCB08, 4}, {0x5FCB30, 4},
+};
+static unsigned char g_map_saved[0x40];
+static int g_mute;
+
+static void MapVars(int save)
+{
+    size_t i, at = 0;
+    for (i = 0; i < sizeof k_map_vars / sizeof k_map_vars[0]; at += k_map_vars[i++].len)
+        memcpy(save ? g_map_saved + at : (void *)k_map_vars[i].addr, save ? (void *)k_map_vars[i].addr : g_map_saved + at,
+               k_map_vars[i].len);
+}
+
+int __cdecl MapSound(int a, int b, int c)
+{
+    if (g_mute)
+        return 0;
+    return ((int (__cdecl *)(int, int, int))PLAY_SOUND)(a, b, c);
+}
+
 /* Replaces the game's render call: draws, waits half a tick, restores what the draw consumed and draws again. */
 unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
 {
@@ -429,8 +455,8 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
                                             /* 5: title screen options, 6: load/save screen; both 3D scenes */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
-    if (g_rate <= 30 || mode == 0x11 || mode == 12)         /* 0x11: drawn differently; 12: level select map, already 60 fps, runs
-                                               its menu logic (input, coin spin) inside the draw: left alone */
+    if (g_rate <= 30 || mode == 0x11 || (mode == 12 && g_rate <= 60))   /* 0x11: drawn differently; 12: level
+                                               select map, already 60 fps */
     {
         memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with when interpolation resumes */
         g_cam_prev_valid = 0;
@@ -454,6 +480,8 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     texanim = *(volatile unsigned int *)TEXANIM;
     ticks = *(volatile int *)TICKS;
 
+    if (mode == 12)
+        MapVars(1);
     g_menu_2d = !gameplay;
     g_menu_captured = 0;
     if (gameplay) {
@@ -474,6 +502,10 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             *(volatile unsigned int *)BLINK = blink;
             *(volatile unsigned int *)TEXANIM = texanim;
             *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
+            if (mode == 12) {
+                MapVars(0);                 /* repeat the same map step */
+                g_mute = 1;
+            }
         }
         g_alpha = (float)(next - t0.QuadPart) / (float)tick + (float)step / (float)tick;
         if (g_alpha > 1.0f) g_alpha = 1.0f;
@@ -488,6 +520,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         }
         next += step;
     }
+    g_mute = 0;
     }
     *(volatile int *)TICKS = ticks;
     if (gameplay)
@@ -685,6 +718,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("Render call not as expected at 0x%X: not groove.exe 2001 Spanish? Nothing patched.", RENDER_CALL);
         BuildPage();
+        if (!HookCall(0x41B2D1, PLAY_SOUND, (const void *)MapSound))
+            Log("Level select sound call not as expected: its sound may repeat");
         if (HookCall(MENU_INPUT_CALL, MENU_INPUT, (const void *)MenuInput))
             Log("Menu: \"Groove Tweaks\" row added to the pause menu");
         else
