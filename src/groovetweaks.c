@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.6"
+#define VERSION "0.5.10"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -418,6 +418,7 @@ static int g_menu_captured;
 
 void __cdecl __attribute__((force_align_arg_pointer)) ListDraw(void)
 {
+
     if (!g_menu_2d) {
         ((void (__cdecl *)(void))LIST_DRAW)();
         return;
@@ -470,12 +471,37 @@ int __cdecl MapSound(int a, int b, int c)
 #define PROJ_ONE      0x0056E008u   /* float, 1.0 */
 
 static void *g_cam;
+/* Scenery width of the menu scenes, in 4:3 screen widths: past it, on wider screens, the camera comes closer just
+ * enough to hide the ends (title: the sky panel and a model end; options: the room's walls). Measured at 32:9 (k 2.667):
+ * title 1.37 closer, options 2.18, load/save 1.88 (the least that shows no black). 0 = scene left alone. */
+/* Camera lift (world units, y is up) per unit of that zoom, set by eye at 32:9: zoomed, the load/save screen's
+ * middle girl moves her head past the top edge (32 up at zoom 1.88), and the options screen's two characters sit low
+ * (170 down at zoom 2.18). No zoom, no lift. */
+static float SceneLift(int mode)
+{
+    switch (mode) {
+    case 5: return -170.0f / 1.18f;
+    case 6: return 32.0f / 0.88f;
+    default: return 0.0f;
+    }
+}
+
+static float SceneSpan(int mode)
+{
+    switch (mode) {
+    case 2: return 1.95f;     /* title screen */
+    case 5: return 1.2230f;   /* title options */
+    case 6: return 1.4180f;   /* load/save screen */
+    default: return 0.0f;
+    }
+}
 static float g_sprite_x = 1.0f / 512.0f;   /* 3D sprite width factor, see k_sprite_sites */
 static float g_fx_flat = 1.0f / 1280.0f;   /* particle width factors, see FxStub */
 static float g_fx_pool = 1.0f / 128.0f;
 float g_fx_inv_k = 1.0f;
 static float g_cam_a, g_cam_b;
 static unsigned int g_proj_w, g_proj_h;
+static int g_proj_mode = -1;
 
 static float ScreenShape(void)   /* screen width/height over 4:3; 1 when the original shape is asked for */
 {
@@ -496,6 +522,13 @@ static void ProjCompute(void)
     y = one / (*(float *)PROJ_ASPECT * t * g_cam_b);
     if (k >= 1.0f) x /= k;   /* wider than 4:3: open the sides */
     else y *= k;             /* narrower: open the top and bottom */
+    {
+        float span = SceneSpan(*(volatile int *)GAME_MODE);   /* menu scenes: hide the scenery's ends */
+        if (span > 0.0f && k > span) {
+            x *= k / span;
+            y *= k / span;
+        }
+    }
     g_sprite_x = (1.0f / 512.0f) / (k > 1.0f ? k : 1.0f);
     g_fx_flat = (1.0f / 1280.0f) / (k > 1.0f ? k : 1.0f);
     g_fx_pool = (1.0f / 128.0f) / (k > 1.0f ? k : 1.0f);
@@ -708,6 +741,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
                                             /* 5: title screen options, 6: load/save screen; both 3D scenes */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
+    if (mode != g_proj_mode) { g_proj_mode = mode; g_proj_dirty = 1; }   /* the title camera zoom depends on it */
     if (g_proj_dirty || g_proj_w != ((volatile unsigned int *)SCREEN_WH)[0] || g_proj_h != ((volatile unsigned int *)SCREEN_WH)[1]) {
         g_proj_dirty = 0;            /* settings or resolution changed */
         ProjCompute();
@@ -731,7 +765,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     {
         static LONGLONG base;               /* when this logic step was due (QPC): the game's tick boundary */
         LONGLONG next, now;
-        int fixed;
+        int fixed, lift;
         LONGLONG tick = g_freq.QuadPart / rate, step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
@@ -762,6 +796,10 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     /* A FrameRate that is a multiple of the logic rate (120 = 4 draws per step) uses the fixed schedule of the
      * first versions: draw k of n at k/n of the step, blended k/n of the way. Other rates go by time. */
     fixed = g_rate % rate == 0 && g_rate / rate <= 16 ? g_rate / rate : 0;
+    {
+        float span = SceneSpan(mode), k = ScreenShape();
+        lift = span > 0.0f && k > span ? (int)(SceneLift(mode) * (k / span - 1.0f)) : 0;
+    }
     for (g_k = 1; g_k <= 16; g_k++) {
         if (g_k > 1) {
             WaitUntil(fixed ? t0.QuadPart + tick * (g_k - 1) / fixed : next);
@@ -788,7 +826,15 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             BlendIn();
             Blend2D();
         }
+        if (lift) {                         /* the game sets the camera every step: lifted for the draw only */
+            ((volatile int *)CAM_POS)[1] += lift;
+            ((volatile int *)CAM_TARGET)[1] += lift;
+        }
         r = render();
+        if (lift) {
+            ((volatile int *)CAM_POS)[1] -= lift;
+            ((volatile int *)CAM_TARGET)[1] -= lift;
+        }
         if (gameplay) {
             Restore();
             Restore2D();
