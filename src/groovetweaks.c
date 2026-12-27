@@ -13,7 +13,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.1.3"
+#define VERSION "0.1.4"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -409,7 +409,8 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     int gameplay = mode == 3 || mode == 4 || mode == 6, rate = mode == 12 ? 60 : 30;   /* 6: load/save screen, a 3D scene */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
-    if (mode == 0x11)                       /* drawn differently by the game: left alone */
+    if (mode == 0x11 || mode == 12)         /* 0x11: drawn differently; 12: level select map, already 60 fps, runs
+                                               its menu logic (input, coin spin) inside the draw: left alone */
         return render();
     if (!gameplay) {
         memset(g_prev, 0, sizeof g_prev);   /* no entities to blend in menus; nothing to blend with afterwards */
