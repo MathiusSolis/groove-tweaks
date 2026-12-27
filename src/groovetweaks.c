@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.4"
+#define VERSION "0.5.5"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -28,6 +28,7 @@
 #define BLINK         0x005844D8u   /* per-render counters */
 #define TEXANIM       0x005861D4u
 #define PAUSED        0x00584240u   /* non-zero while the pause menu is open: the logic steps do not run */
+#define SCREEN_WH     0x00583038u   /* width, height in pixels */
 #define PLAY_SOUND    0x00546170u   /* (0, -0x80, 8): the menu's change sound */
 #define ENT_HEAD      0x006D9A38u   /* entity list: next at +4 */
 #define ENT_POOL      0x006D99C0u   /* pool base, entries of 0x154 */
@@ -72,7 +73,8 @@ static unsigned int g_frame;
 #define MAX_2D       8192
 #define VERT_SIZE    0x20         /* a first version assumed 0x1C: it compared colours and wrote over texture coordinates */
 #define MAX_2D_VERTS 131072
-#define SNAP_2D      20.0f        /* pixels: farther in one step is a wrong pair (e.g. menu rows), drawn as it is */
+#define SNAP_2D      20.0f        /* pixels at 640x480 (scaled to the resolution): farther in one step is a wrong
+                                     pair (e.g. menu rows), drawn as it is */
 struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; int rank; };
 static struct item2d g_2d_prev[MAX_2D], g_2d_cur[MAX_2D];
 static int g_2d_prev_n, g_2d_cur_n, g_2d_prev_valid;
@@ -352,11 +354,17 @@ static void Capture2D(const unsigned int *heads)
     }
 }
 
+static float ScreenShape(void);
+
 static void Blend2D(void)
 {
     int i, j;
-    float t = g_alpha;
+    float t = g_alpha, k = ScreenShape(), snap[2];
 
+    snap[0] = SNAP_2D * (float)((volatile unsigned int *)SCREEN_WH)[0] / 640.0f / (k > 1.0f ? k : 1.0f);
+    snap[1] = SNAP_2D * (float)((volatile unsigned int *)SCREEN_WH)[1] / 480.0f;
+    if (snap[0] < SNAP_2D) snap[0] = SNAP_2D;
+    if (snap[1] < SNAP_2D) snap[1] = SNAP_2D;
     for (i = 0; i < g_2d_cur_n; i++) {
         struct item2d *c = &g_2d_cur[i], *p;
         int jump = 0;
@@ -365,7 +373,7 @@ static void Blend2D(void)
         p = &g_2d_prev[g_2d_match[i]];
         for (j = 0; j < (int)c->count * 2; j++) {
             float d = g_xy_cur[c->xy * 2 + j] - g_xy_prev[p->xy * 2 + j];
-            if (d > SNAP_2D || d < -SNAP_2D) { jump = 1; break; }
+            if (d > snap[j & 1] || d < -snap[j & 1]) { jump = 1; break; }
         }
         if (jump)
             continue;
@@ -460,7 +468,6 @@ int __cdecl MapSound(int a, int b, int c)
 #define PROJ_ASPECT   0x00582F84u   /* 0.75, set with the display mode */
 #define PROJ_ANGLE_K  0x0056E050u   /* double */
 #define PROJ_ONE      0x0056E008u   /* float, 1.0 */
-#define SCREEN_WH     0x00583038u   /* width, height in pixels */
 
 static void *g_cam;
 static float g_sprite_x = 1.0f / 512.0f;   /* 3D sprite width factor, see k_sprite_sites */
