@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.5"
+#define VERSION "0.5.6"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -471,6 +471,9 @@ int __cdecl MapSound(int a, int b, int c)
 
 static void *g_cam;
 static float g_sprite_x = 1.0f / 512.0f;   /* 3D sprite width factor, see k_sprite_sites */
+static float g_fx_flat = 1.0f / 1280.0f;   /* particle width factors, see FxStub */
+static float g_fx_pool = 1.0f / 128.0f;
+float g_fx_inv_k = 1.0f;
 static float g_cam_a, g_cam_b;
 static unsigned int g_proj_w, g_proj_h;
 
@@ -494,6 +497,9 @@ static void ProjCompute(void)
     if (k >= 1.0f) x /= k;   /* wider than 4:3: open the sides */
     else y *= k;             /* narrower: open the top and bottom */
     g_sprite_x = (1.0f / 512.0f) / (k > 1.0f ? k : 1.0f);
+    g_fx_flat = (1.0f / 1280.0f) / (k > 1.0f ? k : 1.0f);
+    g_fx_pool = (1.0f / 128.0f) / (k > 1.0f ? k : 1.0f);
+    g_fx_inv_k = 1.0f / (k > 1.0f ? k : 1.0f);
     *(float *)PROJ_X = x / fov;
     *(float *)PROJ_Y = y / fov;
     g_proj_w = ((volatile unsigned int *)SCREEN_WH)[0];
@@ -628,6 +634,49 @@ __asm__(
     "    push 0x43C0DC\n"
     "    ret\n"
     ".att_syntax\n");
+
+/* Particles (FUN_0042C8C0 walks the list at [0x6D97DC]): each billboard's half width comes from the screen width
+ * with no shape term, so on a wide screen they were k times too wide. Perspective billboards (dust, splashes):
+ * width * size / w at 0x42EE75 gets a last multiply by 1/k (6 bytes become a jump to FxStub). Flat-size billboards
+ * read 1/1280 at 0x42C8F6 and the pooled effects (FUN_00431950) 1/128 at 0x434D4C: both read the mod's factor. The
+ * heights and the centres are untouched. */
+extern void FxStub(void);
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl _FxStub\n"
+    "_FxStub:\n"
+    "    fmul st, st(1)\n"                 /* the replaced instructions */
+    "    fmul dword ptr [esp+0x34]\n"
+    "    fmul dword ptr [_g_fx_inv_k]\n"
+    "    push 0x42EE7B\n"
+    "    ret\n"
+    ".att_syntax\n");
+
+static int PatchOperand(unsigned int at, unsigned int expect, const void *to)
+{
+    DWORD old;
+    if (*(unsigned int *)at != expect || !VirtualProtect((void *)at, 4, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    *(unsigned int *)at = (unsigned int)(UINT_PTR)to;
+    VirtualProtect((void *)at, 4, old, &old);
+    return 1;
+}
+
+static int PatchFxJump(void)
+{
+    static const unsigned char orig[6] = {0xD8, 0xC9, 0xD8, 0x4C, 0x24, 0x34};
+    unsigned char code[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    int rel = (int)((UINT_PTR)FxStub - (0x42EE75 + 5));
+    DWORD old;
+    if (memcmp((void *)0x42EE75, orig, 6) || !VirtualProtect((void *)0x42EE75, 6, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memcpy(code + 1, &rel, 4);
+    memcpy((void *)0x42EE75, code, 6);
+    VirtualProtect((void *)0x42EE75, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)0x42EE75, 6);
+    return 1;
+}
 
 typedef int (__cdecl *bitmap_fn)(int, int, int, int, int, int, int, int);
 
@@ -981,6 +1030,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 }
             }
             Log("3D sprites on wide screens: %u of 2 sites patched", ok);
+            ok = PatchFxJump() + PatchOperand(0x42C8F8, 0x56E430, &g_fx_flat) + PatchOperand(0x434D4E, 0x56E444, &g_fx_pool);
+            Log("Particles on wide screens: %u of 3 sites patched", ok);
             {
                 static const unsigned char push1c4[5] = {0x68, 0xC4, 0x01, 0x00, 0x00};
                 unsigned char code[5] = {0xE8};
