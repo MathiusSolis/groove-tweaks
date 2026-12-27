@@ -409,7 +409,8 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     unsigned char r = 0;
 
     static int last_mode = -1;
-    int gameplay = mode == 3 || mode == 4 || mode == 6, rate = mode == 12 ? 60 : 30;   /* 6: load/save screen, a 3D scene */
+    int gameplay = mode == 3 || mode == 4 || mode == 5 || mode == 6, rate = mode == 12 ? 60 : 30;
+                                            /* 5: title screen options, 6: load/save screen; both 3D scenes */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
     if (g_rate <= 30 || mode == 0x11 || mode == 12)         /* 0x11: drawn differently; 12: level select map, already 60 fps, runs
