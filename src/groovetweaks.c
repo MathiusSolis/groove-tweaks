@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.4.4"
+#define VERSION "0.4.6"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -476,7 +476,9 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         g_frame += 2;
     }
     {
-        static LONGLONG next;               /* when the next draw is due (QPC); carried across steps */
+        static LONGLONG base;               /* when this logic step was due (QPC): the game's tick boundary */
+        LONGLONG next, now;
+        int fixed;
         LONGLONG tick = g_freq.QuadPart / rate, step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
@@ -497,11 +499,19 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
         g_part_n = 0;
     /* Draws every 1/FrameRate s until the next logic step is due; each one blended by the time elapsed since this
      * step (one step of delay, as every interpolation). Any FrameRate works, not only multiples of 30. */
-    if (next < t0.QuadPart || next > t0.QuadPart + tick)
-        next = t0.QuadPart;
-    for (g_k = 1; g_k <= 16 && (g_k == 1 || next < t0.QuadPart + tick); g_k++) {
+    /* The blend of each draw comes from the real time it is made, counted from the step's tick boundary, so motion
+     * stays even whatever the draws cost (a draw waiting for the screen's vertical sync takes a whole refresh); no
+     * draw is started that cannot finish before the next step is due, so the game never falls behind its 30 steps. */
+    base += (LONGLONG)(ticks > 0 ? ticks : 1) * tick;
+    if (base > t0.QuadPart || t0.QuadPart - base > tick)
+        base = t0.QuadPart;
+    next = t0.QuadPart;
+    /* A FrameRate that is a multiple of the logic rate (120 = 4 draws per step) uses the fixed schedule of the
+     * first versions: draw k of n at k/n of the step, blended k/n of the way. Other rates go by time. */
+    fixed = g_rate % rate == 0 && g_rate / rate <= 16 ? g_rate / rate : 0;
+    for (g_k = 1; g_k <= 16; g_k++) {
         if (g_k > 1) {
-            WaitUntil(next);
+            WaitUntil(fixed ? t0.QuadPart + tick * (g_k - 1) / fixed : next);
             memcpy((void *)DRAW_HEADS, g_heads, sizeof g_heads);
             *(volatile unsigned int *)POOL_MARK_A = mark_a;
             *(volatile unsigned int *)POOL_MARK_B = mark_b;
@@ -513,7 +523,13 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
                 g_mute = 1;
             }
         }
-        g_alpha = (float)(next - t0.QuadPart) / (float)tick + (float)step / (float)tick;
+        if (fixed)
+            g_alpha = (float)g_k / (float)fixed;
+        else {
+            QueryPerformanceCounter((LARGE_INTEGER *)&now);
+            g_alpha = (float)(now - base + step) / (float)tick;
+            if (g_alpha < 0.0f) g_alpha = 0.0f;
+        }
         if (g_alpha > 1.0f) g_alpha = 1.0f;
         if (g_alpha < 1.0f && gameplay) {
             BlendIn();
@@ -525,6 +541,10 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             Restore2D();
         }
         next += step;
+        QueryPerformanceCounter((LARGE_INTEGER *)&now);
+        if (now < next) now = next;              /* the next draw would start then */
+        if (g_alpha >= 1.0f || (!fixed && now + step > base + tick + step / 2))
+            break;                               /* shown at the current state, or no time left before the next step */
     }
     g_mute = 0;
     }
