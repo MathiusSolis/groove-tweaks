@@ -13,7 +13,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.1.1"
+#define VERSION "0.1.3"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -372,6 +372,30 @@ static void Keep2D(void)
     g_2d_prev_valid = 1;
 }
 
+/* Menus build part of their 2D items while drawing, so there the 2D layer is captured and blended just before the
+ * game draws the sorted list (FUN_00424be0, called from 0x43813E and 0x54AC96), when every item is in it. Each
+ * draw of a step rebuilds the same items in the same pool memory (the pool mark is put back), so the captured
+ * vertex pointers stay valid. */
+#define LIST_DRAW 0x00424BE0u
+static int g_menu_2d;   /* set by the render hook outside gameplay */
+static int g_menu_captured;
+
+void __cdecl __attribute__((force_align_arg_pointer)) ListDraw(void)
+{
+    if (!g_menu_2d) {
+        ((void (__cdecl *)(void))LIST_DRAW)();
+        return;
+    }
+    if (g_k == 1) {
+        Capture2D((const unsigned int *)DRAW_HEADS);
+        g_menu_captured = 1;
+    }
+    if (g_k < g_sub)
+        Blend2D();
+    ((void (__cdecl *)(void))LIST_DRAW)();
+    Restore2D();
+}
+
 /* Replaces the game's render call: draws, waits half a tick, restores what the draw consumed and draws again. */
 unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
 {
@@ -382,7 +406,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     unsigned char r = 0;
 
     static int last_mode = -1;
-    int gameplay = mode == 3 || mode == 4, rate = mode == 12 ? 60 : 30;
+    int gameplay = mode == 3 || mode == 4 || mode == 6, rate = mode == 12 ? 60 : 30;   /* 6: load/save screen, a 3D scene */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
     if (mode == 0x11)                       /* drawn differently by the game: left alone */
@@ -401,11 +425,13 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     texanim = *(volatile unsigned int *)TEXANIM;
     ticks = *(volatile int *)TICKS;
 
-    if (gameplay)
+    g_menu_2d = !gameplay;
+    g_menu_captured = 0;
+    if (gameplay) {
         Capture();
-    else
+        Capture2D(g_heads);
+    } else
         g_part_n = 0;
-    Capture2D(g_heads);
     for (g_k = 1; g_k <= g_sub; g_k++) {
         if (g_k > 1) {
             WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (rate * g_sub));
@@ -416,20 +442,22 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             *(volatile unsigned int *)TEXANIM = texanim;
             *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
         }
-        if (g_k < g_sub) {
-            if (gameplay)
-                BlendIn();
+        if (g_k < g_sub && gameplay) {
+            BlendIn();
             Blend2D();
         }
         r = render();
-        if (gameplay)
+        if (gameplay) {
             Restore();
-        Restore2D();
+            Restore2D();
+        }
     }
     *(volatile int *)TICKS = ticks;
     if (gameplay)
         Keep();
-    Keep2D();
+    if (gameplay || g_menu_captured)
+        Keep2D();
+    g_menu_2d = 0;
     if (!g_logged_extra) { Log("Extra draw running (mode %d)", mode); g_logged_extra = 1; }
     return r;
 }
@@ -467,6 +495,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Render hooked: %d draws per logic tick in gameplay", SUBFRAMES);
         else
             Log("Render call not as expected at 0x%X: not groove.exe 2001 Spanish? Nothing patched.", RENDER_CALL);
+        if (!HookCall(0x43813E, LIST_DRAW, (const void *)ListDraw) || !HookCall(0x54AC96, LIST_DRAW, (const void *)ListDraw))
+            Log("2D list draw calls not as expected: menus are not blended");
         if (HookCall(ANIM_DRAW_CALL, MODEL_DRAW, (const void *)AnimDrawStub))
             Log("Animation blending on");
         else
