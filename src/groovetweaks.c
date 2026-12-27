@@ -2,14 +2,15 @@
  *
  * The game runs its logic in fixed 30 Hz ticks (FUN_0041cee0(30) waits for the next tick and stores the number of
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
- * Stage 1: draw every logic frame twice, the second time half a tick later, with the state the first draw changed put
- * back, and no interpolation yet. It proves that the HUD, effects and pacing survive extra draws. */
+ * Every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
+ * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
+ * put back between them. Stage 2: entity position, angles and scale, and the camera. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.0.1"
+#define VERSION "0.0.3"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -21,6 +22,23 @@
 #define POOL_MARK_B   0x00586170u
 #define BLINK         0x005844D8u   /* per-render counters */
 #define TEXANIM       0x005861D4u
+#define ENT_HEAD      0x006D9A38u   /* entity list: next at +4 */
+#define ENT_POOL      0x006D99C0u   /* pool base, entries of 0x154 */
+#define ENT_STRIDE    0x154
+#define ENT_MAX       2048
+#define CAM_POS       0x005790B0u   /* 3 ints */
+#define CAM_TARGET    0x006D9980u   /* 3 ints */
+#define SUBFRAMES     4             /* draws per 30 Hz logic tick: 2 = 60 fps, 4 = 120 fps */
+#define SNAP_DIST     32768         /* a jump larger than this (8 units) in one step is not blended */
+#define CAM_SNAP_DIST 65536
+
+struct ent_state {
+    unsigned int ent, model;
+    int pos[3], ang[3], scale[3];
+    int valid;
+};
+static struct ent_state g_prev[ENT_MAX], g_cur[ENT_MAX];
+static int g_cam_prev[6], g_cam_cur[6], g_cam_prev_valid;
 
 static FILE *g_log;
 static unsigned int g_heads[DRAW_HEADS_N];
@@ -36,6 +54,99 @@ static void Log(const char *fmt, ...)
 }
 
 typedef unsigned char (__cdecl *render_fn)(void);
+
+static int Far(const int *a, const int *b, int limit)
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        if (a[i] - b[i] > limit || b[i] - a[i] > limit)
+            return 1;
+    return 0;
+}
+
+static int g_k;   /* blend factor of the draw being made: g_k / SUBFRAMES */
+
+static int Mid(int a, int b) { return a + (int)((long long)(b - a) * g_k / SUBFRAMES); }
+
+static int MidAngle(int a, int b)   /* angles: a full turn is 2^24 */
+{
+    int d = (int)((unsigned int)(b - a) << 8) >> 8;
+    return a + d * g_k / SUBFRAMES;
+}
+
+/* Remember the current state of every entity and the camera (g_cur). */
+static void Capture(void)
+{
+    unsigned int pool = *(volatile unsigned int *)ENT_POOL, e = *(volatile unsigned int *)ENT_HEAD;
+    int n = 0, i;
+
+    for (i = 0; i < ENT_MAX; i++)
+        g_cur[i].valid = 0;
+    for (; e && n < 4096; e = *(volatile unsigned int *)(e + 4), n++) {
+        unsigned int idx = (e - pool) / ENT_STRIDE;
+        struct ent_state *c;
+        if (e < pool || idx >= ENT_MAX)
+            continue;
+        c = &g_cur[idx];
+        c->ent = e; c->model = *(unsigned int *)(e + 0x10);
+        memcpy(c->ang, (void *)(e + 0x20), 12);
+        memcpy(c->pos, (void *)(e + 0x30), 12);
+        memcpy(c->scale, (void *)(e + 0x60), 12);
+        c->valid = 1;
+    }
+    memcpy(g_cam_cur, (void *)CAM_POS, 12);
+    memcpy(g_cam_cur + 3, (void *)CAM_TARGET, 12);
+}
+
+/* Put the state g_k / SUBFRAMES of the way from the previous to the current one in the game. */
+static void BlendIn(void)
+{
+    int i, j;
+
+    for (j = 0; j < ENT_MAX; j++) {
+        struct ent_state *c = &g_cur[j], *p = &g_prev[j];
+        unsigned int e = c->ent;
+        if (!c->valid || !p->valid || p->ent != e || p->model != c->model || Far(p->pos, c->pos, SNAP_DIST))
+            continue;
+        for (i = 0; i < 3; i++) {
+            ((int *)(e + 0x30))[i] = Mid(p->pos[i], c->pos[i]);
+            ((int *)(e + 0x20))[i] = MidAngle(p->ang[i], c->ang[i]);
+            ((int *)(e + 0x60))[i] = Mid(p->scale[i], c->scale[i]);
+        }
+    }
+    if (g_cam_prev_valid && !Far(g_cam_prev, g_cam_cur, CAM_SNAP_DIST) && !Far(g_cam_prev + 3, g_cam_cur + 3, CAM_SNAP_DIST))
+        for (i = 0; i < 3; i++) {
+            ((int *)CAM_POS)[i] = Mid(g_cam_prev[i], g_cam_cur[i]);
+            ((int *)CAM_TARGET)[i] = Mid(g_cam_prev[3 + i], g_cam_cur[3 + i]);
+        }
+}
+
+
+/* Put the current state back in the game. */
+static void Restore(void)
+{
+    int i;
+
+    for (i = 0; i < ENT_MAX; i++) {
+        struct ent_state *c = &g_cur[i];
+        if (c->valid) {
+            memcpy((void *)(c->ent + 0x20), c->ang, 12);
+            memcpy((void *)(c->ent + 0x30), c->pos, 12);
+            memcpy((void *)(c->ent + 0x60), c->scale, 12);
+        }
+    }
+    memcpy((void *)CAM_POS, g_cam_cur, 12);
+    memcpy((void *)CAM_TARGET, g_cam_cur + 3, 12);
+}
+
+/* Keep the current state as the previous one for the next frame. */
+static void Keep(void)
+{
+    memcpy(g_prev, g_cur, sizeof g_prev);
+    memcpy(g_cam_prev, g_cam_cur, sizeof g_cam_prev);
+    g_cam_prev_valid = 1;
+}
+
 
 static void WaitUntil(LONGLONG t)
 {
@@ -57,8 +168,11 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     LARGE_INTEGER t0;
     unsigned char r;
 
-    if (mode != 3 && mode != 4)
+    if (mode != 3 && mode != 4) {
+        memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with after a menu, cutscene or load */
+        g_cam_prev_valid = 0;
         return render();
+    }
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
     mark_a = *(volatile unsigned int *)POOL_MARK_A;
@@ -67,17 +181,24 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     texanim = *(volatile unsigned int *)TEXANIM;
     ticks = *(volatile int *)TICKS;
 
-    r = render();
-
-    WaitUntil(t0.QuadPart + g_freq.QuadPart / 60);
-    memcpy((void *)DRAW_HEADS, g_heads, sizeof g_heads);
-    *(volatile unsigned int *)POOL_MARK_A = mark_a;
-    *(volatile unsigned int *)POOL_MARK_B = mark_b;
-    *(volatile unsigned int *)BLINK = blink;
-    *(volatile unsigned int *)TEXANIM = texanim;
-    *(volatile int *)TICKS = 0;              /* effects that advance by the tick count stay put */
-    r = render();
+    Capture();
+    for (g_k = 1; g_k <= SUBFRAMES; g_k++) {
+        if (g_k > 1) {
+            WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (30 * SUBFRAMES));
+            memcpy((void *)DRAW_HEADS, g_heads, sizeof g_heads);
+            *(volatile unsigned int *)POOL_MARK_A = mark_a;
+            *(volatile unsigned int *)POOL_MARK_B = mark_b;
+            *(volatile unsigned int *)BLINK = blink;
+            *(volatile unsigned int *)TEXANIM = texanim;
+            *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
+        }
+        if (g_k < SUBFRAMES)
+            BlendIn();
+        r = render();
+        Restore();
+    }
     *(volatile int *)TICKS = ticks;
+    Keep();
     if (!g_logged_extra) { Log("Extra draw running (mode %d)", mode); g_logged_extra = 1; }
     return r;
 }
