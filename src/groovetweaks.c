@@ -2,7 +2,7 @@
  *
  * The game runs its logic in fixed 30 Hz ticks (FUN_0041cee0(30) waits for the next tick and stores the number of
  * elapsed ticks in [0x5724D4]; the logic runs that many times) and then draws once (call 0x41DD20 at 0x41D853).
- * Every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
+ * In gameplay every logic frame is drawn SUBFRAMES times, a fraction of a tick apart: k/SUBFRAMES of the way between the previous
  * and the current logic state (entities and camera), the last one the current state (4 = 120 fps). The draws' side effects (2D list, vertex pool, counters) are
  * put back between them. Blended: entity position, angles and scale, the camera, particles, the 2D layer queued by the
  * logic (HUD, texts: vertices of each item, paired with the previous step's item) and rigid-part animation (each
@@ -13,7 +13,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.1.1"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -110,14 +110,15 @@ static int Far(const int *a, const int *b, int limit)
     return 0;
 }
 
-static int g_k;   /* blend factor of the draw being made: g_k / SUBFRAMES */
+static int g_k;   /* blend factor of the draw being made: g_k / g_sub */
+static int g_sub = SUBFRAMES;   /* draws per logic step this frame */
 
-static int Mid(int a, int b) { return a + (int)((long long)(b - a) * g_k / SUBFRAMES); }
+static int Mid(int a, int b) { return a + (int)((long long)(b - a) * g_k / g_sub); }
 
 static int MidAngle(int a, int b)   /* angles: a full turn is 2^24 */
 {
     int d = (int)((unsigned int)(b - a) << 8) >> 8;
-    return a + d * g_k / SUBFRAMES;
+    return a + d * g_k / g_sub;
 }
 
 /* Remember the current state of every entity and the camera (g_cur). */
@@ -230,7 +231,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) BlendedFrame(unsig
     struct ent_state *c, *p;
     float t, *a, *b;
 
-    if (!frame || g_k <= 0 || g_k >= SUBFRAMES || e < pool)
+    if (!frame || g_k <= 0 || g_k >= g_sub || e < pool)
         return frame;
     idx = (e - pool) / ENT_STRIDE;
     if (idx >= ENT_MAX)
@@ -242,7 +243,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) BlendedFrame(unsig
     parts = *(unsigned short *)(model + 0x86);
     if (!prevframe || prevframe == frame || parts == 0 || parts > MAX_PARTS)
         return frame;
-    t = (float)g_k / SUBFRAMES;
+    t = (float)g_k / g_sub;
     a = (float *)prevframe; b = (float *)frame;
     for (i = 0; i < parts * 16; i++)
         g_parts[i] = a[i] + (b[i] - a[i]) * t;
@@ -327,7 +328,7 @@ static void Capture2D(const unsigned int *heads)
 static void Blend2D(void)
 {
     int i, j;
-    float t = (float)g_k / SUBFRAMES;
+    float t = (float)g_k / g_sub;
 
     for (i = 0; i < g_2d_cur_n; i++) {
         struct item2d *c = &g_2d_cur[i], *p;
@@ -378,15 +379,20 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     int mode = *(volatile int *)GAME_MODE, ticks;
     unsigned int mark_a, mark_b, blink, texanim;
     LARGE_INTEGER t0;
-    unsigned char r;
+    unsigned char r = 0;
 
-    if (mode != 3 && mode != 4) {
-        memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with after a menu, cutscene or load */
-        g_cam_prev_valid = 0;
-        g_frame += 2;                       /* particle positions from before are too old */
-        g_2d_prev_valid = 0;
+    static int last_mode = -1;
+    int gameplay = mode == 3 || mode == 4, rate = mode == 12 ? 60 : 30;
+
+    if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
+    if (mode == 0x11)                       /* drawn differently by the game: left alone */
         return render();
+    if (!gameplay) {
+        memset(g_prev, 0, sizeof g_prev);   /* no entities to blend in menus; nothing to blend with afterwards */
+        g_cam_prev_valid = 0;
+        g_frame += 2;
     }
+    g_sub = SUBFRAMES * 30 / rate;          /* 120 draws per second either way */
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
     mark_a = *(volatile unsigned int *)POOL_MARK_A;
@@ -395,11 +401,14 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     texanim = *(volatile unsigned int *)TEXANIM;
     ticks = *(volatile int *)TICKS;
 
-    Capture();
+    if (gameplay)
+        Capture();
+    else
+        g_part_n = 0;
     Capture2D(g_heads);
-    for (g_k = 1; g_k <= SUBFRAMES; g_k++) {
+    for (g_k = 1; g_k <= g_sub; g_k++) {
         if (g_k > 1) {
-            WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (30 * SUBFRAMES));
+            WaitUntil(t0.QuadPart + g_freq.QuadPart * (g_k - 1) / (rate * g_sub));
             memcpy((void *)DRAW_HEADS, g_heads, sizeof g_heads);
             *(volatile unsigned int *)POOL_MARK_A = mark_a;
             *(volatile unsigned int *)POOL_MARK_B = mark_b;
@@ -407,16 +416,19 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
             *(volatile unsigned int *)TEXANIM = texanim;
             *(volatile int *)TICKS = 0;      /* effects that advance by the tick count move only once */
         }
-        if (g_k < SUBFRAMES) {
-            BlendIn();
+        if (g_k < g_sub) {
+            if (gameplay)
+                BlendIn();
             Blend2D();
         }
         r = render();
-        Restore();
+        if (gameplay)
+            Restore();
         Restore2D();
     }
     *(volatile int *)TICKS = ticks;
-    Keep();
+    if (gameplay)
+        Keep();
     Keep2D();
     if (!g_logged_extra) { Log("Extra draw running (mode %d)", mode); g_logged_extra = 1; }
     return r;
