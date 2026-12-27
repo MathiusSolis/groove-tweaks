@@ -12,8 +12,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdlib.h>
 
-#define VERSION "0.1.4"
+#define VERSION "0.3.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -87,6 +88,8 @@ static struct part_state *PartSlot(unsigned int node, int insert)
 }
 
 static FILE *g_log;
+static char g_ini[MAX_PATH];
+static volatile int g_rate = 120;   /* FrameRate from the INI: 30 = native (no extra draws), else draws per second */
 static unsigned int g_heads[DRAW_HEADS_N];
 static LARGE_INTEGER g_freq;
 static int g_logged_extra;
@@ -409,15 +412,23 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     int gameplay = mode == 3 || mode == 4 || mode == 6, rate = mode == 12 ? 60 : 30;   /* 6: load/save screen, a 3D scene */
 
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
-    if (mode == 0x11 || mode == 12)         /* 0x11: drawn differently; 12: level select map, already 60 fps, runs
+    if (g_rate <= 30 || mode == 0x11 || mode == 12)         /* 0x11: drawn differently; 12: level select map, already 60 fps, runs
                                                its menu logic (input, coin spin) inside the draw: left alone */
+    {
+        memset(g_prev, 0, sizeof g_prev);   /* nothing to blend with when interpolation resumes */
+        g_cam_prev_valid = 0;
+        g_2d_prev_valid = 0;
+        g_frame += 2;
         return render();
+    }
     if (!gameplay) {
         memset(g_prev, 0, sizeof g_prev);   /* no entities to blend in menus; nothing to blend with afterwards */
         g_cam_prev_valid = 0;
         g_frame += 2;
     }
-    g_sub = SUBFRAMES * 30 / rate;          /* 120 draws per second either way */
+    g_sub = (g_rate + rate / 2) / rate;     /* draws per logic step: FrameRate / logic rate, rounded */
+    if (g_sub < 1) g_sub = 1;
+    if (g_sub > 16) g_sub = 16;
     QueryPerformanceCounter(&t0);
     memcpy(g_heads, (void *)DRAW_HEADS, sizeof g_heads);
     mark_a = *(volatile unsigned int *)POOL_MARK_A;
@@ -463,6 +474,156 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     return r;
 }
 
+/* GrooveTweaks.ini, next to the ASI. Read at start and again whenever the file changes (checked every second), so
+ * an edit with the game running applies at once; the pause menu option writes it. */
+static int ParseRate(const char *v)
+{
+    int r;
+    while (*v == ' ' || *v == '\t') v++;
+    if (!_strnicmp(v, "native", 6) || !_strnicmp(v, "nativo", 6) || !_strnicmp(v, "off", 3))
+        return 30;
+    r = atoi(v);
+    if (r < 30) return 30;
+    if (r > 480) return 480;
+    return r;
+}
+
+static void ReadIni(void)
+{
+    char buf[64];
+    int r;
+    GetPrivateProfileStringA("GrooveTweaks", "FrameRate", "120", buf, sizeof buf, g_ini);
+    r = ParseRate(buf);
+    if (r != g_rate || !g_logged_extra) {
+        Log("FrameRate = %s (%d draws per second%s)", buf, r, r <= 30 ? ", native: no interpolation" : "");
+        g_rate = r;
+    }
+}
+
+static DWORD WINAPI IniWatch(LPVOID unused)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    FILETIME last = {0, 0};
+    (void)unused;
+    for (;;) {
+        if (GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a) &&
+            CompareFileTime(&a.ftLastWriteTime, &last) != 0) {
+            last = a.ftLastWriteTime;
+            ReadIni();
+        }
+        Sleep(1000);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Pause menu: a "Groove Tweaks" row (before "Continuar") opens our page, built like the game's "Opciones diversas"
+ * (title, blank, label row + value row on the same line, back). The game's menus are descriptors {y, dy, count,
+ * cursor, items, tick} of 0x18-byte items {text, selectable, callback(arg), arg, draw flags, input mask}; the current
+ * one is [0x583770], a sub-page is opened by pushing it (0x4170A0) and making ours current; back pops it. The pause
+ * root (0x571DA0, items 0x583780) is handled every frame by 0x419280, which calls the input function 0x418EE0(desc)
+ * at 0x4192F3: there the row is added to a copy of its items, only in a level ([0x584240] != 0).
+ * ------------------------------------------------------------------------------------------------------------- */
+#define MENU_INPUT_CALL 0x004192F3u
+#define MENU_INPUT      0x00418EE0u
+#define PAUSE_ROOT      0x00571DA0u
+#define PAUSE_ITEMS     0x00583780u
+#define CUR_MENU        0x00583770u
+#define MENU_PUSH       0x004170A0u
+#define MENU_BACK_CB    0x004171A0u   /* "Volver ..." rows */
+#define IN_LEVEL        0x00584240u
+#define PRESSED         0x005FCB08u   /* 0x20 right, 0x80 left, 0x4000 accept */
+#define PLAY_SOUND      0x00546170u   /* (0, -0x80, 8): the menu's change sound */
+#define BACK_TEXT_ITEM  0x00584128u   /* "Volver al menú principal" item of "Opciones diversas" (its text pointer) */
+
+struct menu_item { const char *text; int selectable; int (__cdecl *cb)(int); int arg; int flags; int mask; };
+struct menu_desc { int y, dy, count, cursor; struct menu_item *items; void *tick; };
+
+static struct menu_item g_root_items[16];
+static struct menu_item g_page_items[5];
+static struct menu_desc g_page = {42, 20, 5, 2, g_page_items, 0};
+static char g_rate_text[16];
+static const int k_rates[] = {30, 60, 120, 240};
+
+static void Save(const char *key, const char *value)
+{
+    if (!WritePrivateProfileStringA("GrooveTweaks", key, value, g_ini))
+        Log("Could not save %s to the INI", key);
+    Log("Menu: %s = %s", key, value);
+}
+
+static void RateText(void)
+{
+    if (g_rate <= 30) strcpy(g_rate_text, "Nativo");
+    else snprintf(g_rate_text, sizeof g_rate_text, "%d", g_rate);
+}
+
+static int __cdecl RateRow(int arg)
+{
+    int pressed = *(volatile int *)PRESSED, i, n = sizeof k_rates / sizeof k_rates[0], sel = -1;
+    char buf[16];
+    (void)arg;
+    if (pressed & 0xA0) {
+        for (i = 0; i < n; i++)
+            if (k_rates[i] == g_rate) sel = i;
+        if (sel < 0) {   /* a value from the INI outside the list: go to the next one up or down */
+            for (sel = 0; sel < n && k_rates[sel] < g_rate; sel++) ;
+            if (pressed & 0x80) sel--;
+        } else
+            sel += (pressed & 0x20) ? 1 : -1;
+        sel = (sel + n) % n;
+        g_rate = k_rates[sel];
+        ((void (__cdecl *)(int, int, int))PLAY_SOUND)(0, -0x80, 8);
+        if (g_rate <= 30) strcpy(buf, "native"); else snprintf(buf, sizeof buf, "%d", g_rate);
+        Save("FrameRate", buf);
+    }
+    RateText();
+    return 0;
+}
+
+static int __cdecl OpenPage(int arg)
+{
+    (void)arg;
+    ((void (__cdecl *)(unsigned int))MENU_PUSH)(*(volatile unsigned int *)CUR_MENU);
+    *(volatile unsigned int *)CUR_MENU = (unsigned int)&g_page;
+    g_page_items[4].text = *(const char **)BACK_TEXT_ITEM;   /* the game's own text, set up after the DLL loads */
+    g_page.cursor = 2;
+    RateText();
+    return 0;
+}
+
+static void BuildPage(void)
+{
+    struct menu_item *it = g_page_items;
+    memset(g_page_items, 0, sizeof g_page_items);
+    it[0].text = "Groove Tweaks"; it[0].flags = 4;
+    it[1].text = ""; it[1].flags = 4;
+    it[2].text = "Interpolaci\xF3n"; it[2].selectable = 1; it[2].cb = RateRow; it[2].arg = 7; it[2].flags = 0x41; it[2].mask = 0xA0;
+    it[3].text = g_rate_text; it[3].flags = 0x26;
+    it[4].text = ""; it[4].selectable = 1; it[4].cb = (int (__cdecl *)(int))MENU_BACK_CB;
+    it[4].flags = 4; it[4].mask = 0x4000;
+    RateText();
+}
+
+int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc *desc)
+{
+    if ((unsigned int)desc == PAUSE_ROOT) {
+        if (*(volatile int *)IN_LEVEL != 0 && desc->count > 0 && desc->count < 15) {
+            int n = desc->count, i;
+            struct menu_item *src = (struct menu_item *)PAUSE_ITEMS;
+            for (i = 0; i < 7 && i < n; i++) g_root_items[i] = src[i];
+            memset(&g_root_items[7], 0, sizeof g_root_items[7]);
+            g_root_items[7].text = "Groove Tweaks"; g_root_items[7].selectable = 1; g_root_items[7].cb = OpenPage;
+            g_root_items[7].flags = 4; g_root_items[7].mask = 0x4000;
+            for (i = 7; i < n; i++) g_root_items[i + 1] = src[i];
+            desc->items = g_root_items;
+            desc->count = n + 1;
+        } else
+            desc->items = (struct menu_item *)PAUSE_ITEMS;
+    }
+    return ((int (__cdecl *)(struct menu_desc *))MENU_INPUT)(desc);
+}
+
 static int HookCall(unsigned int site, unsigned int target, const void *to)
 {
     unsigned char code[5] = {0xE8};
@@ -488,14 +649,21 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, path, MAX_PATH);
         dot = strrchr(path, '.');
-        if (dot) strcpy(dot, ".log");
+        if (dot) { strcpy(dot, ".ini"); strcpy(g_ini, path); strcpy(dot, ".log"); }
         g_log = fopen(path, "w");
         Log("GrooveTweaks " VERSION);
+        ReadIni();
+        CloseHandle(CreateThread(NULL, 0, IniWatch, NULL, 0, NULL));
         QueryPerformanceFrequency(&g_freq);
         if (HookCall(RENDER_CALL, RENDER, (const void *)RenderTwice))
-            Log("Render hooked: %d draws per logic tick in gameplay", SUBFRAMES);
+            Log("Render hooked: extra draws by FrameRate");
         else
             Log("Render call not as expected at 0x%X: not groove.exe 2001 Spanish? Nothing patched.", RENDER_CALL);
+        BuildPage();
+        if (HookCall(MENU_INPUT_CALL, MENU_INPUT, (const void *)MenuInput))
+            Log("Menu: \"Groove Tweaks\" row added to the pause menu");
+        else
+            Log("Menu: code not as expected at 0x%X, no menu row (the INI still applies)", MENU_INPUT_CALL);
         if (!HookCall(0x43813E, LIST_DRAW, (const void *)ListDraw) || !HookCall(0x54AC96, LIST_DRAW, (const void *)ListDraw))
             Log("2D list draw calls not as expected: menus are not blended");
         if (HookCall(ANIM_DRAW_CALL, MODEL_DRAW, (const void *)AnimDrawStub))
