@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.6.0"
+#define VERSION "1.0.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -355,6 +355,7 @@ static void Capture2D(const unsigned int *heads)
 }
 
 static float ScreenShape(void);
+static int Round(float v) { return (int)(v >= 0.0f ? v + 0.5f : v - 0.5f); }
 
 static void Blend2D(void)
 {
@@ -473,15 +474,15 @@ int __cdecl MapSound(int a, int b, int c)
 static void *g_cam;
 /* Scenery width of the menu scenes, in 4:3 screen widths: past it, on wider screens, the camera comes closer just
  * enough to hide the ends (title: the sky panel and a model end; options: the room's walls). Measured at 32:9 (k 2.667):
- * title 1.37 closer, options 2.18, load/save 1.88 (the least that shows no black). 0 = scene left alone. */
+ * title 1.37 closer, options 2.18 (the least that shows no black), load/save 2.35 (framed by the user). 0 = left alone. */
 /* Camera lift (world units, y is up) per unit of that zoom, set by eye at 32:9: zoomed, the load/save screen's
- * middle girl moves her head past the top edge (32 up at zoom 1.88), and the options screen's two characters sit low
+ * middle girl is framed from the waist up (320 up at zoom 2.35, chosen by the user), and the options screen's two characters sit low
  * (170 down at zoom 2.18). No zoom, no lift. */
 static float SceneLift(int mode)
 {
     switch (mode) {
     case 5: return -170.0f / 1.18f;
-    case 6: return 32.0f / 0.88f;
+    case 6: return 320.0f / 1.35f;
     default: return 0.0f;
     }
 }
@@ -491,9 +492,47 @@ static float SceneSpan(int mode)
     switch (mode) {
     case 2: return 1.95f;     /* title screen */
     case 5: return 1.2230f;   /* title options */
-    case 6: return 1.4180f;   /* load/save screen */
+    case 6: return 1.1348f;   /* load/save screen */
     default: return 0.0f;
     }
+}
+
+/* Per-scene settings (menu: Escenas de menú; INI: TitleZoom/TitleHeight, OptionsZoom/OptionsHeight, LoadZoom/
+ * LoadHeight): "auto" uses the values above for the current screen; a number sets the zoom (1 = none) or the camera
+ * height (world units, + up). Choosing a resolution in the game's menu sets them back to auto. */
+static const int k_scene_modes[3] = {2, 5, 6};
+static volatile float g_scene_zoom[3], g_scene_height[3];
+static volatile int g_scene_zoom_set[3], g_scene_height_set[3];
+
+static int SceneIndex(int mode)
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        if (k_scene_modes[i] == mode) return i;
+    return -1;
+}
+
+static float SceneZoomAuto(int mode)
+{
+    float span = SceneSpan(mode), k = ScreenShape();
+    return span > 0.0f && k > span ? k / span : 1.0f;
+}
+
+static float SceneZoom(int mode)
+{
+    int i = SceneIndex(mode);
+    return i >= 0 && g_scene_zoom_set[i] ? g_scene_zoom[i] : SceneZoomAuto(mode);
+}
+
+static float SceneHeightAuto(int mode)
+{
+    return SceneLift(mode) * (SceneZoomAuto(mode) - 1.0f);
+}
+
+static float SceneHeight(int mode)
+{
+    int i = SceneIndex(mode);
+    return i >= 0 && g_scene_height_set[i] ? g_scene_height[i] : SceneHeightAuto(mode);
 }
 static float g_sprite_x = 1.0f / 512.0f;   /* 3D sprite width factor, see k_sprite_sites */
 static float g_fx_flat = 1.0f / 1280.0f;   /* particle width factors, see FxStub */
@@ -525,11 +564,9 @@ static void ProjCompute(void)
     if (k >= 1.0f) x /= k;   /* wider than 4:3: open the sides */
     else y *= k;             /* narrower: open the top and bottom */
     {
-        float span = SceneSpan(*(volatile int *)GAME_MODE);   /* menu scenes: hide the scenery's ends */
-        if (span > 0.0f && k > span) {
-            x *= k / span;
-            y *= k / span;
-        }
+        float z = SceneZoom(*(volatile int *)GAME_MODE);   /* menu scenes: hide the scenery's ends */
+        x *= z;
+        y *= z;
     }
     g_sprite_x = (1.0f / 512.0f) / (k > 1.0f ? k : 1.0f);
     g_fx_flat = (1.0f / 1280.0f) / (k > 1.0f ? k : 1.0f);
@@ -569,12 +606,36 @@ static const struct { unsigned int target, site; } k_emit_sites[] = {
     {0x424900, 0x418453}, {0x424900, 0x41846D}, {0x424900, 0x41848D}, {0x424900, 0x418934}, {0x424900, 0x41895F},
 };
 
-static int g_block;   /* depth of nested emitter calls: only the outermost one narrows */
+#define WIDE_MENU 1.6f   /* how much wider the menu scenes page spreads its texts */
+static unsigned int g_scenes_addr;   /* &g_scenes, defined with the menus below */
+
+/* Extra move of one piece (x from lo to hi, before narrowing) on the menu scenes page: from its edge on the outer
+ * side (pieces left of the centre from their left edge, right of it from their right edge, a centred title from
+ * its centre), so names stay aligned left, values right, and the arrows outside them. */
+static int g_text_align = -1;   /* FUN_00436550's alignment argument for the text being narrowed (-1: not a text) */
+
+static float WideShift(float lo, float hi, float c, float k)
+{
+    float s2 = k < WIDE_MENU ? k : WIDE_MENU, mid = (lo + hi) * 0.5f, anchor;
+    if (g_text_align == 2 || g_text_align == 6) anchor = lo;        /* left-aligned text */
+    else if (g_text_align == 3 || g_text_align == 5) anchor = hi;   /* right-aligned text */
+    else if (g_text_align >= 0) anchor = mid;                       /* centred text */
+    else if (mid > c - c * 0.03f && mid < c + c * 0.03f) anchor = mid;
+    else anchor = mid < c ? lo : hi;
+    return (anchor - c) / k * (s2 - 1.0f);
+}
+
+static int OnScenesPage(void)
+{
+    return g_scenes_addr && *(volatile unsigned int *)0x00583770u == g_scenes_addr;
+}
+static int g_block;
+static int g_per_item;   /* the emitter call being narrowed draws separate pieces (menu arrows) */   /* depth of nested emitter calls: only the outermost one narrows */
 
 static void Narrow2D(unsigned int old0, unsigned int old1)
 {
     static unsigned int done[512];
-    float k = ScreenShape(), w = (float)((volatile unsigned int *)SCREEN_WH)[0], lo = 1e9f, hi = -1e9f, c;
+    float k = ScreenShape(), w = (float)((volatile unsigned int *)SCREEN_WH)[0], lo = 1e9f, hi = -1e9f, c = 0.0f, shift = 0.0f;
     unsigned int node, n_done, i, j, list, pass;
     if (k <= 1.0f)
         return;
@@ -585,6 +646,13 @@ static void Narrow2D(unsigned int old0, unsigned int old1)
                 return;                  /* nothing, or the full screen width: left alone */
             c = w * 0.5f;   /* towards the screen's centre: pieces of one picture (logo, bars, the coin and its
                                count, a menu label and its value) keep their places to each other, as in 4:3 */
+            if (OnScenesPage()) {
+                /* the menu scenes page has long names: its texts keep their shape but spread wider (not past
+                   the stretched layout) */
+                /* each piece moves from its edge on the outer side (names from the left, values and the right
+                   arrow from the right, a centred title from its centre), so alignment and order stay */
+                shift = WideShift(lo, hi, c, k);
+            }
         }
         for (list = 0; list < 2; list++)
             for (node = ((volatile unsigned int *)DRAW_HEADS)[list]; node && node != (list ? old1 : old0);
@@ -594,10 +662,19 @@ static void Narrow2D(unsigned int old0, unsigned int old1)
                 if (!v || n == 0 || n > 64 || i < n_done)   /* two items may share one vertex block */
                     continue;
                 if (n_done < 512) done[n_done++] = v;
+                if (pass == 1 && g_per_item && OnScenesPage()) {   /* both row arrows come in one call: each its own */
+                    float ilo = 1e9f, ihi = -1e9f;
+                    for (j = 0; j < n; j++) {
+                        float x = *(float *)(v + j * VERT_SIZE);
+                        if (x < ilo) ilo = x;
+                        if (x > ihi) ihi = x;
+                    }
+                    shift = WideShift(ilo, ihi, c, k);
+                }
                 for (j = 0; j < n; j++) {
                     float *x = (float *)(v + j * VERT_SIZE);
                     if (pass == 0) { if (*x < lo) lo = *x; if (*x > hi) hi = *x; }
-                    else *x = c + (*x - c) / k;
+                    else *x = c + (*x - c) / k + shift;
                 }
             }
     }
@@ -616,13 +693,42 @@ typedef long long (__cdecl *emit_fn)(int, int, int, int, int, int, int, int, int
         return r; \
     }
 EMIT_WRAP(EmitGlyph, 0x435D10)
-EMIT_WRAP(EmitText, 0x436550)
+EMIT_WRAP(EmitTextCall, 0x436550)
+
+/* FUN_00436550(text, y, r, g, b, ?, alignment, x): 0, 1, 4 centred; 2, 6 from x; 3, 5 ending at x */
+long long __cdecl __attribute__((force_align_arg_pointer)) EmitText(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j)
+{
+    long long r;
+    int outer = g_block == 0;
+    if (outer) g_text_align = g;
+    r = EmitTextCall(a, b, c, d, e, f, g, h, i, j);
+    if (outer) g_text_align = -1;
+    return r;
+}
 EMIT_WRAP(EmitText2, 0x436A80)
 EMIT_WRAP(EmitDialog, 0x40D970)
 EMIT_WRAP(EmitHud, 0x425D40)
 EMIT_WRAP(EmitBox, 0x43C960)
-EMIT_WRAP(EmitArrow, 0x424710)
-EMIT_WRAP(EmitTri, 0x424900)
+EMIT_WRAP(EmitArrowCall, 0x424710)
+EMIT_WRAP(EmitTriCall, 0x424900)
+
+long long __cdecl __attribute__((force_align_arg_pointer)) EmitArrow(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j)
+{
+    long long r;
+    g_per_item = 1;
+    r = EmitArrowCall(a, b, c, d, e, f, g, h, i, j);
+    g_per_item = 0;
+    return r;
+}
+
+long long __cdecl __attribute__((force_align_arg_pointer)) EmitTri(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j)
+{
+    long long r;
+    g_per_item = 1;
+    r = EmitTriCall(a, b, c, d, e, f, g, h, i, j);
+    g_per_item = 0;
+    return r;
+}
 
 static const void *EmitWrapper(unsigned int target)
 {
@@ -648,10 +754,15 @@ void __cdecl __attribute__((force_align_arg_pointer)) NarrowBitmap(float *v)
 {
     float k = ScreenShape(), cx = (float)((volatile unsigned int *)SCREEN_WH)[0] * 0.5f;
     int j;
+    float lo = 1e9f, hi = -1e9f, shift = 0.0f;
     if (g_bitmap_full || k <= 1.0f)
         return;
+    if (OnScenesPage()) {   /* the row arrows: spread with the texts */
+        for (j = 0; j < 6; j++) { if (v[j * 8] < lo) lo = v[j * 8]; if (v[j * 8] > hi) hi = v[j * 8]; }
+        shift = WideShift(lo, hi, cx, k);
+    }
     for (j = 0; j < 6; j++)
-        v[j * 8] = cx + (v[j * 8] - cx) / k;
+        v[j * 8] = cx + (v[j * 8] - cx) / k + shift;
 }
 
 extern void BitmapStub(void);
@@ -745,10 +856,14 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
     if (mode != g_proj_mode) { g_proj_mode = mode; g_proj_dirty = 1; }   /* the title camera zoom depends on it */
     if (g_proj_dirty || g_proj_w != ((volatile unsigned int *)SCREEN_WH)[0] || g_proj_h != ((volatile unsigned int *)SCREEN_WH)[1]) {
-        if (g_proj_w && !g_proj_dirty && g_aspect != 0.0f) {   /* resolution changed in the game's menu: back to */
-            g_aspect = 0.0f;                                     /* the shape of the new resolution */
+        if (g_proj_w && !g_proj_dirty) {   /* resolution changed in the game's menu: back to the new screen's values */
+            static const char *keys[6] = {"TitleZoom", "TitleHeight", "OptionsZoom", "OptionsHeight", "LoadZoom", "LoadHeight"};
+            int i;
+            g_aspect = 0.0f;
             WritePrivateProfileStringA("GrooveTweaks", "Aspect", "auto", g_ini);
-            Log("Resolution changed: Aspect = auto");
+            for (i = 0; i < 3; i++) g_scene_zoom_set[i] = g_scene_height_set[i] = 0;
+            for (i = 0; i < 6; i++) WritePrivateProfileStringA("GrooveTweaks", keys[i], "auto", g_ini);
+            Log("Resolution changed: Aspect and menu scenes = auto");
         }
         g_proj_dirty = 0;            /* settings or resolution changed */
         ProjCompute();
@@ -804,8 +919,7 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
      * first versions: draw k of n at k/n of the step, blended k/n of the way. Other rates go by time. */
     fixed = g_rate % rate == 0 && g_rate / rate <= 16 ? g_rate / rate : 0;
     {
-        float span = SceneSpan(mode), k = ScreenShape();
-        lift = span > 0.0f && k > span ? (int)(SceneLift(mode) * (k / span - 1.0f)) : 0;
+        lift = Round(SceneHeight(mode));
     }
     for (g_k = 1; g_k <= 16; g_k++) {
         if (g_k > 1) {
@@ -902,6 +1016,23 @@ static void ReadIni(void)
         f = (float)atof(buf);
         if (f < 0.5f) f = 0.5f;
         if (f > 2.0f) f = 2.0f;
+        {
+            static const char *zk[3] = {"TitleZoom", "OptionsZoom", "LoadZoom"}, *hk[3] = {"TitleHeight", "OptionsHeight", "LoadHeight"};
+            int i;
+            for (i = 0; i < 3; i++) {
+                int set;
+                float v;
+                GetPrivateProfileStringA("GrooveTweaks", zk[i], "auto", buf, sizeof buf, g_ini);
+                set = _strnicmp(buf, "auto", 4) != 0; v = (float)atof(buf);
+                if (set && (v < 0.5f || v > 5.0f)) set = 0;
+                if (set != g_scene_zoom_set[i] || (set && v != g_scene_zoom[i])) {
+                    g_scene_zoom_set[i] = set; g_scene_zoom[i] = v; g_proj_dirty = 1;
+                }
+                GetPrivateProfileStringA("GrooveTweaks", hk[i], "auto", buf, sizeof buf, g_ini);
+                set = _strnicmp(buf, "auto", 4) != 0; v = (float)atof(buf);
+                g_scene_height_set[i] = set; g_scene_height[i] = v;
+            }
+        }
         if (a != g_aspect || f != g_fov) {
             g_aspect = a; g_fov = f; g_proj_dirty = 1;
             Log("Aspect = %s (%.3f), FOV = %.2f", a == 0.0f ? "auto" : buf[0] ? "set" : "?", a, f);
@@ -950,8 +1081,11 @@ struct menu_item { const char *text; int selectable; int (__cdecl *cb)(int); int
 struct menu_desc { int y, dy, count, cursor; struct menu_item *items; void *tick; };
 
 static struct menu_item g_root_items[16];
-static struct menu_item g_page_items[9];
-static struct menu_desc g_page = {32, 20, 9, 2, g_page_items, 0};
+static struct menu_item g_page_items[10];
+static struct menu_desc g_page = {26, 20, 10, 2, g_page_items, 0};
+static struct menu_item g_scene_items[14];
+static struct menu_desc g_scenes = {36, 20, 14, 1, g_scene_items, 0};
+static char g_scene_text[6][80];
 static char g_rate_text[16], g_aspect_text[24], g_fov_text[16];
 static const int k_rates[] = {30, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
 
@@ -1051,12 +1185,104 @@ static int __cdecl FovRow(int arg)
     return 0;
 }
 
+/* Menu scenes page: zoom and camera height of the title, options and load/save scenes. Left/right change the value
+ * (from what is shown), accept sets it back to auto. */
+static const char *const k_scene_names[3] = {"la pantalla de t\xEDtulo", "la pantalla de opciones", "la pantalla de carga"};
+static char g_scene_label[6][64];
+
+static void SceneTexts(void)   /* "(por defecto)" only while the value is the screen's own */
+{
+    int i;
+    for (i = 0; i < 3; i++) {
+        int m = k_scene_modes[i];
+        float z = SceneZoom(m), za = SceneZoomAuto(m);
+        int h = Round(SceneHeight(m)), ha = Round(SceneHeightAuto(m));
+        snprintf(g_scene_label[i * 2], sizeof g_scene_label[0], "FOV de %s", k_scene_names[i]);
+        snprintf(g_scene_label[i * 2 + 1], sizeof g_scene_label[0], "Posici\xF3n vertical de la c\xE1mara en %s", k_scene_names[i]);
+        snprintf(g_scene_text[i * 2], sizeof g_scene_text[0], "%.2f%s", z,
+                 Round(z * 100.0f) == Round(za * 100.0f) ? " (por defecto)" : "");
+        snprintf(g_scene_text[i * 2 + 1], sizeof g_scene_text[0], "%d%s", h, h == ha ? " (por defecto)" : "");
+    }
+}
+
+static void SceneChange(int row)
+{
+    static const char *keys[6] = {"TitleZoom", "TitleHeight", "OptionsZoom", "OptionsHeight", "LoadZoom", "LoadHeight"};
+    int pressed = *(volatile int *)PRESSED, i = row / 2, m = k_scene_modes[i];
+    char buf[16];
+    if (pressed & 0x4000) {                         /* accept: back to auto */
+        if (row & 1) g_scene_height_set[i] = 0; else g_scene_zoom_set[i] = 0;
+        strcpy(buf, "auto");
+    } else if (pressed & 0xA0) {
+        int up = (pressed & 0x20) != 0;
+        if (row & 1) {
+            float h = SceneHeight(m) + (up ? 10.0f : -10.0f);
+            h = (float)(int)(h >= 0 ? h / 10.0f + 0.5f : h / 10.0f - 0.5f) * 10.0f;
+            if (h > 1000.0f) h = 1000.0f;
+            if (h < -1000.0f) h = -1000.0f;
+            g_scene_height[i] = h; g_scene_height_set[i] = 1;
+            snprintf(buf, sizeof buf, "%d", (int)h);
+        } else {
+            float z = SceneZoom(m) + (up ? 0.01f : -0.01f);
+            z = (float)(int)(z * 100.0f + 0.5f) / 100.0f;
+            if (z > 4.0f) z = 4.0f;
+            if (z < 0.5f) z = 0.5f;
+            g_scene_zoom[i] = z; g_scene_zoom_set[i] = 1;
+            snprintf(buf, sizeof buf, "%.2f", z);
+        }
+    } else {
+        SceneTexts();
+        return;
+    }
+    g_proj_dirty = 1;
+    ((void (__cdecl *)(int, int, int))PLAY_SOUND)(0, -0x80, 8);
+    Save(keys[row], buf);
+    SceneTexts();
+}
+
+#define SCENE_ROW(n) static int __cdecl SceneRow##n(int arg) { (void)arg; SceneChange(n); return 0; }
+SCENE_ROW(0) SCENE_ROW(1) SCENE_ROW(2) SCENE_ROW(3) SCENE_ROW(4) SCENE_ROW(5)
+static int (__cdecl *const k_scene_rows[6])(int) = {SceneRow0, SceneRow1, SceneRow2, SceneRow3, SceneRow4, SceneRow5};
+
+static int __cdecl OpenScenes(int arg)
+{
+    struct menu_item *it = g_scene_items;
+    int i;
+    (void)arg;
+    memset(g_scene_items, 0, sizeof g_scene_items);
+    it[0].text = "Configuraci\xF3n de c\xE1mara y FOV de los men\xFAs"; it[0].flags = 4;
+    for (i = 0; i < 6; i++) {   /* as the game's own pages: a name with arrows (0x41), its value at the right (0x26) */
+        it[1 + i * 2].text = g_scene_label[i]; it[1 + i * 2].selectable = 1; it[1 + i * 2].cb = k_scene_rows[i];
+        it[1 + i * 2].arg = 7; it[1 + i * 2].flags = 0x41; it[1 + i * 2].mask = 0xA0 | 0x4000;
+        it[2 + i * 2].text = g_scene_text[i]; it[2 + i * 2].flags = 0x26;
+    }
+    it[13].text = *(const char **)BACK_TEXT_ITEM; it[13].selectable = 1; it[13].cb = (int (__cdecl *)(int))MENU_BACK_CB;
+    it[13].flags = 4; it[13].mask = 0x4000;
+    SceneTexts();
+    ((void (__cdecl *)(unsigned int))MENU_PUSH)(*(volatile unsigned int *)CUR_MENU);
+    *(volatile unsigned int *)CUR_MENU = (unsigned int)&g_scenes;
+    g_scenes.cursor = 1;
+    g_scenes_addr = (unsigned int)&g_scenes;
+    return 0;
+}
+
+/* Pause menu in a level: "Salir al escritorio" closes the game (as closing its window). */
+static int __cdecl QuitGame(int arg)
+{
+    HWND w = GetActiveWindow();
+    (void)arg;
+    Log("Menu: quit to desktop");
+    if (!w || !PostMessageA(w, WM_CLOSE, 0, 0))
+        ExitProcess(0);
+    return 0;
+}
+
 static int __cdecl OpenPage(int arg)
 {
     (void)arg;
     ((void (__cdecl *)(unsigned int))MENU_PUSH)(*(volatile unsigned int *)CUR_MENU);
     *(volatile unsigned int *)CUR_MENU = (unsigned int)&g_page;
-    g_page_items[8].text = *(const char **)BACK_TEXT_ITEM;   /* the game's own text, set up after the DLL loads */
+    g_page_items[9].text = *(const char **)BACK_TEXT_ITEM;   /* the game's own text, set up after the DLL loads */
     g_page.cursor = 2;
     PageTexts();
     return 0;
@@ -1074,8 +1300,9 @@ static void BuildPage(void)
     it[5].text = g_aspect_text; it[5].flags = 0x26;
     it[6].text = "Campo de visi\xF3n"; it[6].selectable = 1; it[6].cb = FovRow; it[6].arg = 7; it[6].flags = 0x41; it[6].mask = 0xA0;
     it[7].text = g_fov_text; it[7].flags = 0x26;
-    it[8].text = ""; it[8].selectable = 1; it[8].cb = (int (__cdecl *)(int))MENU_BACK_CB;
-    it[8].flags = 4; it[8].mask = 0x4000;
+    it[8].text = "Configuraci\xF3n de c\xE1mara y FOV de los men\xFAs"; it[8].selectable = 1; it[8].cb = OpenScenes; it[8].flags = 4; it[8].mask = 0x4000;
+    it[9].text = ""; it[9].selectable = 1; it[9].cb = (int (__cdecl *)(int))MENU_BACK_CB;
+    it[9].flags = 4; it[9].mask = 0x4000;
     PageTexts();
 }
 
@@ -1083,6 +1310,8 @@ int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc 
 {
     if (desc == &g_page)
         PageTexts();   /* an INI edit shows at once */
+    if (desc == &g_scenes)
+        SceneTexts();
     if ((unsigned int)desc == PAUSE_ROOT) {
         if (desc->count > 0 && desc->count < 15) {
             int n = desc->count, i;
@@ -1094,6 +1323,14 @@ int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc 
             for (i = 7; i < n; i++) g_root_items[i + 1] = src[i];
             desc->items = g_root_items;
             desc->count = n + 1;
+            if (*(volatile int *)PAUSED != 0 && n + 1 < 16) {   /* in a level: quit to desktop, last */
+                memset(&g_root_items[n + 1], 0, sizeof g_root_items[0]);
+                g_root_items[n + 1].text = "Salir al escritorio"; g_root_items[n + 1].selectable = 1;
+                g_root_items[n + 1].cb = QuitGame; g_root_items[n + 1].flags = 4; g_root_items[n + 1].mask = 0x4000;
+                desc->count = n + 2;
+                desc->dy = 16;   /* one more row: closer rows keep it all on screen (the game's 18 ran off the bottom) */
+            } else
+                desc->dy = 18;   /* the game's spacing (title screen options) */
         }
     }
     return ((int (__cdecl *)(struct menu_desc *))MENU_INPUT)(desc);
