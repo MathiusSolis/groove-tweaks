@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.4.2"
+#define VERSION "0.4.3"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -75,6 +75,7 @@ struct item2d { unsigned int bucket, node, verts, count, tex, xy; float uv[4]; i
 static struct item2d g_2d_prev[MAX_2D], g_2d_cur[MAX_2D];
 static int g_2d_prev_n, g_2d_cur_n, g_2d_prev_valid;
 static float g_xy_prev[MAX_2D_VERTS * 2], g_xy_cur[MAX_2D_VERTS * 2];
+static float g_z_cur[MAX_2D_VERTS];   /* the draw lowers z of some items in place (0x42530x): put back before each draw */
 static int g_2d_match[MAX_2D];   /* index into g_2d_prev, or -1 */
 
 static struct part_state *PartSlot(unsigned int node, int insert)
@@ -299,6 +300,7 @@ static void Capture2D(const unsigned int *heads)
             for (i = 0; i < (int)c; i++) {
                 g_xy_cur[(xy + i) * 2] = *(float *)(it->verts + i * VERT_SIZE);
                 g_xy_cur[(xy + i) * 2 + 1] = *(float *)(it->verts + i * VERT_SIZE + 4);
+                g_z_cur[xy + i] = *(float *)(it->verts + i * VERT_SIZE + 8);
             }
             xy += c;
             n++;
@@ -380,6 +382,7 @@ static void Restore2D(void)
             float *v = (float *)(c->verts + j * VERT_SIZE);
             v[0] = g_xy_cur[(c->xy + j) * 2];
             v[1] = g_xy_cur[(c->xy + j) * 2 + 1];
+            v[2] = g_z_cur[c->xy + j];
         }
     }
 }
