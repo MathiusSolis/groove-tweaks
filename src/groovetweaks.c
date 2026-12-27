@@ -522,7 +522,8 @@ static DWORD WINAPI IniWatch(LPVOID unused)
  * cursor, items, tick} of 0x18-byte items {text, selectable, callback(arg), arg, draw flags, input mask}; the current
  * one is [0x583770], a sub-page is opened by pushing it (0x4170A0) and making ours current; back pops it. The pause
  * root (0x571DA0, items 0x583780) is handled every frame by 0x419280, which calls the input function 0x418EE0(desc)
- * at 0x4192F3: there the row is added to a copy of its items, only in a level ([0x584240] != 0).
+ * at 0x4192F3: there the row is added to a copy of its items. The same menu is the title screen's "Opciones"
+ * (mode 5), so the row is there too.
  * ------------------------------------------------------------------------------------------------------------- */
 #define MENU_INPUT_CALL 0x004192F3u
 #define MENU_INPUT      0x00418EE0u
@@ -608,7 +609,7 @@ static void BuildPage(void)
 int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc *desc)
 {
     if ((unsigned int)desc == PAUSE_ROOT) {
-        if (*(volatile int *)IN_LEVEL != 0 && desc->count > 0 && desc->count < 15) {
+        if (desc->count > 0 && desc->count < 15) {
             int n = desc->count, i;
             struct menu_item *src = (struct menu_item *)PAUSE_ITEMS;
             for (i = 0; i < 7 && i < n; i++) g_root_items[i] = src[i];
@@ -618,8 +619,7 @@ int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc 
             for (i = 7; i < n; i++) g_root_items[i + 1] = src[i];
             desc->items = g_root_items;
             desc->count = n + 1;
-        } else
-            desc->items = (struct menu_item *)PAUSE_ITEMS;
+        }
     }
     return ((int (__cdecl *)(struct menu_desc *))MENU_INPUT)(desc);
 }
