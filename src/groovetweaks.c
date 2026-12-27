@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.5.10"
+#define VERSION "0.6.0"
 
 #define RENDER_CALL   0x0041D853u   /* call 0x41DD20 (render + present), returns al */
 #define RENDER        0x0041DD20u
@@ -96,7 +96,7 @@ static struct part_state *PartSlot(unsigned int node, int insert)
 
 static FILE *g_log;
 static char g_ini[MAX_PATH];
-static volatile int g_aspect_auto = 1;   /* Aspect = auto: the 3D view fits the screen's shape; 0 = original 4:3 */
+static volatile float g_aspect = 0.0f;   /* Aspect: 0 = auto (the screen's shape), else the width/height to use (4/3 = original) */
 static volatile float g_fov = 1.0f;      /* FOV multiplier: 1 = the original view (vertical, Hor+ on wide screens) */
 static volatile int g_proj_dirty;        /* settings changed: compute the projection again */
 static volatile int g_rate = 120;   /* FrameRate from the INI: 30 = native (no extra draws), else draws per second */
@@ -506,7 +506,9 @@ static int g_proj_mode = -1;
 static float ScreenShape(void)   /* screen width/height over 4:3; 1 when the original shape is asked for */
 {
     unsigned int w = ((volatile unsigned int *)SCREEN_WH)[0], h = ((volatile unsigned int *)SCREEN_WH)[1];
-    if (!g_aspect_auto || !w || !h)
+    if (g_aspect > 0.0f)
+        return g_aspect / (4.0f / 3.0f);
+    if (!w || !h)
         return 1.0f;
     return ((float)w / (float)h) / (4.0f / 3.0f);
 }
@@ -743,6 +745,11 @@ unsigned char __cdecl __attribute__((force_align_arg_pointer)) RenderTwice(void)
     if (mode != last_mode) { Log("Game mode %d", mode); last_mode = mode; g_2d_prev_valid = 0; }
     if (mode != g_proj_mode) { g_proj_mode = mode; g_proj_dirty = 1; }   /* the title camera zoom depends on it */
     if (g_proj_dirty || g_proj_w != ((volatile unsigned int *)SCREEN_WH)[0] || g_proj_h != ((volatile unsigned int *)SCREEN_WH)[1]) {
+        if (g_proj_w && !g_proj_dirty && g_aspect != 0.0f) {   /* resolution changed in the game's menu: back to */
+            g_aspect = 0.0f;                                     /* the shape of the new resolution */
+            WritePrivateProfileStringA("GrooveTweaks", "Aspect", "auto", g_ini);
+            Log("Resolution changed: Aspect = auto");
+        }
         g_proj_dirty = 0;            /* settings or resolution changed */
         ProjCompute();
     }
@@ -882,17 +889,22 @@ static void ReadIni(void)
         g_rate = r;
     }
     {
-        int a;
-        float f;
+        float a = 0.0f, f;
         GetPrivateProfileStringA("GrooveTweaks", "Aspect", "auto", buf, sizeof buf, g_ini);
-        a = _strnicmp(buf, "original", 8) != 0 && _strnicmp(buf, "4:3", 3) != 0;
+        if (!_strnicmp(buf, "original", 8))
+            a = 4.0f / 3.0f;
+        else if (_strnicmp(buf, "auto", 4)) {   /* "16:9" or a number like 1.78 */
+            char *colon = strchr(buf, ':');
+            a = colon ? (float)atof(buf) / (float)atof(colon + 1) : (float)atof(buf);
+            if (!(a >= 0.5f && a <= 6.0f)) a = 0.0f;
+        }
         GetPrivateProfileStringA("GrooveTweaks", "FOV", "1.0", buf, sizeof buf, g_ini);
         f = (float)atof(buf);
         if (f < 0.5f) f = 0.5f;
         if (f > 2.0f) f = 2.0f;
-        if (a != g_aspect_auto || f != g_fov) {
-            g_aspect_auto = a; g_fov = f; g_proj_dirty = 1;
-            Log("Aspect = %s, FOV = %.2f", a ? "auto" : "original 4:3", f);
+        if (a != g_aspect || f != g_fov) {
+            g_aspect = a; g_fov = f; g_proj_dirty = 1;
+            Log("Aspect = %s (%.3f), FOV = %.2f", a == 0.0f ? "auto" : buf[0] ? "set" : "?", a, f);
         }
     }
 }
@@ -938,9 +950,9 @@ struct menu_item { const char *text; int selectable; int (__cdecl *cb)(int); int
 struct menu_desc { int y, dy, count, cursor; struct menu_item *items; void *tick; };
 
 static struct menu_item g_root_items[16];
-static struct menu_item g_page_items[5];
-static struct menu_desc g_page = {42, 20, 5, 2, g_page_items, 0};
-static char g_rate_text[16];
+static struct menu_item g_page_items[9];
+static struct menu_desc g_page = {32, 20, 9, 2, g_page_items, 0};
+static char g_rate_text[16], g_aspect_text[24], g_fov_text[16];
 static const int k_rates[] = {30, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
 
 static void Save(const char *key, const char *value)
@@ -979,14 +991,74 @@ static int __cdecl RateRow(int arg)
     return 0;
 }
 
+/* Screen shape and field of view rows: they write the INI like the frame rate; an INI edit shows here at once. */
+static const struct { float ratio; const char *name, *ini; } k_aspects[] = {
+    {0.0f, "Autom\xE1tica", "auto"}, {4.0f / 3.0f, "Original 4:3", "original"}, {16.0f / 10.0f, "16:10", "16:10"},
+    {16.0f / 9.0f, "16:9", "16:9"}, {21.0f / 9.0f, "21:9", "21:9"}, {32.0f / 9.0f, "32:9", "32:9"},
+};
+#define N_ASPECTS (int)(sizeof k_aspects / sizeof k_aspects[0])
+
+static int AspectIndex(void)
+{
+    int i;
+    for (i = 0; i < N_ASPECTS; i++)
+        if (k_aspects[i].ratio == 0.0f ? g_aspect == 0.0f : g_aspect > k_aspects[i].ratio - 0.01f && g_aspect < k_aspects[i].ratio + 0.01f)
+            return i;
+    return -1;
+}
+
+static void PageTexts(void)
+{
+    int a = AspectIndex();
+    RateText();
+    if (a >= 0) strcpy(g_aspect_text, k_aspects[a].name);
+    else snprintf(g_aspect_text, sizeof g_aspect_text, "%.2f:1", g_aspect);
+    snprintf(g_fov_text, sizeof g_fov_text, "%.2f", g_fov);
+}
+
+static int __cdecl AspectRow(int arg)
+{
+    int pressed = *(volatile int *)PRESSED, sel = AspectIndex();
+    (void)arg;
+    if (pressed & 0xA0) {
+        sel = sel < 0 ? 0 : (sel + ((pressed & 0x20) ? 1 : -1) + N_ASPECTS) % N_ASPECTS;
+        g_aspect = k_aspects[sel].ratio;
+        g_proj_dirty = 1;
+        ((void (__cdecl *)(int, int, int))PLAY_SOUND)(0, -0x80, 8);
+        Save("Aspect", k_aspects[sel].ini);
+    }
+    PageTexts();
+    return 0;
+}
+
+static int __cdecl FovRow(int arg)
+{
+    int pressed = *(volatile int *)PRESSED;
+    char buf[16];
+    (void)arg;
+    if (pressed & 0xA0) {
+        float f = g_fov + ((pressed & 0x20) ? 0.05f : -0.05f);
+        f = (float)(int)(f * 20.0f + 0.5f) / 20.0f;   /* keep it on the 0.05 steps */
+        if (f > 2.0f) f = 0.5f;
+        if (f < 0.5f) f = 2.0f;
+        g_fov = f;
+        g_proj_dirty = 1;
+        ((void (__cdecl *)(int, int, int))PLAY_SOUND)(0, -0x80, 8);
+        snprintf(buf, sizeof buf, "%.2f", f);
+        Save("FOV", buf);
+    }
+    PageTexts();
+    return 0;
+}
+
 static int __cdecl OpenPage(int arg)
 {
     (void)arg;
     ((void (__cdecl *)(unsigned int))MENU_PUSH)(*(volatile unsigned int *)CUR_MENU);
     *(volatile unsigned int *)CUR_MENU = (unsigned int)&g_page;
-    g_page_items[4].text = *(const char **)BACK_TEXT_ITEM;   /* the game's own text, set up after the DLL loads */
+    g_page_items[8].text = *(const char **)BACK_TEXT_ITEM;   /* the game's own text, set up after the DLL loads */
     g_page.cursor = 2;
-    RateText();
+    PageTexts();
     return 0;
 }
 
@@ -998,13 +1070,19 @@ static void BuildPage(void)
     it[1].text = ""; it[1].flags = 4;
     it[2].text = "Interpolaci\xF3n"; it[2].selectable = 1; it[2].cb = RateRow; it[2].arg = 7; it[2].flags = 0x41; it[2].mask = 0xA0;
     it[3].text = g_rate_text; it[3].flags = 0x26;
-    it[4].text = ""; it[4].selectable = 1; it[4].cb = (int (__cdecl *)(int))MENU_BACK_CB;
-    it[4].flags = 4; it[4].mask = 0x4000;
-    RateText();
+    it[4].text = "Proporci\xF3n"; it[4].selectable = 1; it[4].cb = AspectRow; it[4].arg = 7; it[4].flags = 0x41; it[4].mask = 0xA0;
+    it[5].text = g_aspect_text; it[5].flags = 0x26;
+    it[6].text = "Campo de visi\xF3n"; it[6].selectable = 1; it[6].cb = FovRow; it[6].arg = 7; it[6].flags = 0x41; it[6].mask = 0xA0;
+    it[7].text = g_fov_text; it[7].flags = 0x26;
+    it[8].text = ""; it[8].selectable = 1; it[8].cb = (int (__cdecl *)(int))MENU_BACK_CB;
+    it[8].flags = 4; it[8].mask = 0x4000;
+    PageTexts();
 }
 
 int __cdecl __attribute__((force_align_arg_pointer)) MenuInput(struct menu_desc *desc)
 {
+    if (desc == &g_page)
+        PageTexts();   /* an INI edit shows at once */
     if ((unsigned int)desc == PAUSE_ROOT) {
         if (desc->count > 0 && desc->count < 15) {
             int n = desc->count, i;
